@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Custom Dock</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="dock-shell collapsed" aria-label="Custom launcher dock">
+    <div class="collapsed-controls" aria-label="Collapsed dock controls">
+      <div class="dock-drag-handle" aria-label="Drag dock" title="Drag dock">
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+      </div>
+
+      <button class="dock-pill" type="button" aria-label="Expand dock" title="Open dock">
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+      </button>
+    </div>
+
+    <div class="dock dock-content">
+      <section class="dock-apps app-icons" aria-label="Launcher buttons">
+        <button class="dock-button" data-target="chrome" aria-label="Open Chrome" title="Chrome">
+          <img class="dock-icon" data-icon="chrome" alt="">
+          <span class="sr-only">Chrome</span>
+        </button>
+        <button class="dock-button" data-target="vscode" aria-label="Open VS Code" title="VS Code">
+          <img class="dock-icon" data-icon="vscode" alt="">
+          <span class="sr-only">VS Code</span>
+        </button>
+        <button class="dock-button" data-target="laragon" aria-label="Open Laragon" title="Laragon">
+          <img class="dock-icon" data-icon="laragon" alt="">
+          <span class="sr-only">Laragon</span>
+        </button>
+        <button class="dock-button" data-target="opera" aria-label="Open Opera" title="Opera">
+          <img class="dock-icon" data-icon="opera" alt="">
+          <span class="sr-only">Opera</span>
+        </button>
+        <button class="dock-button work-mode" data-target="workMode" aria-label="Start Work Mode" title="Work Mode">
+          <span class="work-mode-icon" aria-hidden="true"></span>
+          <span class="sr-only">Work Mode</span>
+        </button>
+        <button class="dock-button danger" data-target="shutdown" aria-label="Shutdown" title="Shutdown">
+          <span class="shutdown-icon" aria-hidden="true"></span>
+          <span class="sr-only">Shutdown</span>
+        </button>
+      </section>
+
+      <section class="media-widget is-empty" aria-label="Media player">
+        <div class="media-text">
+          <span id="mediaTitle" class="media-title">No media playing</span>
+          <span id="mediaArtist" class="media-artist"></span>
+        </div>
+        <div class="media-controls">
+          <button class="media-control" data-media-action="previous" aria-label="Previous track" title="Previous" disabled>&lsaquo;</button>
+          <button class="media-control play-pause" data-media-action="playPause" aria-label="Play or pause" title="Play/Pause" disabled>&#9654;</button>
+          <button class="media-control" data-media-action="next" aria-label="Next track" title="Next" disabled>&gt;</button>
+        </div>
+      </section>
+
+      <section class="system-monitor" aria-label="System monitor">
+        <span>CPU <strong id="cpuValue">--%</strong></span>
+        <span class="monitor-divider" aria-hidden="true"></span>
+        <span>RAM <strong id="ramValue">--%</strong></span>
+        <span class="monitor-divider" aria-hidden="true"></span>
+        <span id="batteryStatus" class="battery-normal">BAT <strong id="batteryValue">--</strong></span>
+        <span class="monitor-divider" aria-hidden="true"></span>
+        <time id="timeValue">--:--</time>
+      </section>
+
+      <div id="windowSwitcher" class="window-switcher is-hidden" role="menu" aria-label="Open windows"></div>
+    </div>
+  </main>
+
+  <script>
+    const dockShell = document.querySelector('.dock-shell');
+    const dock = document.querySelector('.dock-content');
+    const dockPill = document.querySelector('.dock-pill');
+    const appIconContainer = document.querySelector('.app-icons');
+    const buttons = document.querySelectorAll('.dock-button');
+    const cpuValue = document.querySelector('#cpuValue');
+    const ramValue = document.querySelector('#ramValue');
+    const batteryStatus = document.querySelector('#batteryStatus');
+    const batteryValue = document.querySelector('#batteryValue');
+    const timeValue = document.querySelector('#timeValue');
+    const mediaWidget = document.querySelector('.media-widget');
+    const mediaTitle = document.querySelector('#mediaTitle');
+    const mediaArtist = document.querySelector('#mediaArtist');
+    const mediaControls = document.querySelectorAll('.media-control');
+    const playPauseButton = document.querySelector('.play-pause');
+    const windowSwitcher = document.querySelector('#windowSwitcher');
+    const switcherApps = new Set(['chrome', 'vscode', 'opera']);
+    const switcherCache = new Map();
+    const switcherHoverDelay = 100;
+    const switcherCacheMaxAge = 10000;
+    let batteryManager = null;
+    let pointerX = 0;
+    let magnifyFrame = null;
+    let switcherTimer = null;
+    let switcherHideTimer = null;
+    let activeSwitcherButton = null;
+    let activeSwitcherRequest = 0;
+    let dockMode = 'collapsed';
+    let collapseTimer = null;
+    let contentFadeTimer = null;
+    let pointerInsideDock = false;
+    let pointerInsideSwitcher = false;
+
+    async function setDockMode(mode) {
+      if (dockMode === mode) {
+        return;
+      }
+
+      dockMode = mode;
+
+      if (contentFadeTimer) {
+        clearTimeout(contentFadeTimer);
+        contentFadeTimer = null;
+      }
+
+      if (mode === 'expanded') {
+        // Resize the transparent Electron window before fading in the full dock.
+        dockShell.classList.remove('collapsed');
+        dockShell.classList.add('expanded');
+        await window.dockApi.setDockMode('expanded');
+        requestAnimationFrame(() => {
+          dockShell.classList.add('content-visible');
+        });
+        return;
+      }
+
+      // Fade out controls first, then shrink the BrowserWindow into the pill.
+      dockShell.classList.remove('content-visible');
+      resetMagnification();
+      windowSwitcher.classList.add('is-hidden');
+      windowSwitcher.replaceChildren();
+
+      contentFadeTimer = setTimeout(async () => {
+        dockShell.classList.remove('expanded');
+        dockShell.classList.add('collapsed');
+        await window.dockApi.setDockMode('collapsed');
+      }, 150);
+    }
+
+    function scheduleCollapse() {
+      if (collapseTimer) {
+        clearTimeout(collapseTimer);
+      }
+
+      collapseTimer = setTimeout(() => {
+        if (pointerInsideDock || pointerInsideSwitcher) {
+          return;
+        }
+
+        resetMagnification();
+        windowSwitcher.classList.add('is-hidden');
+        windowSwitcher.replaceChildren();
+        setDockMode('collapsed');
+      }, 420);
+    }
+
+    function expandDock() {
+      if (collapseTimer) {
+        clearTimeout(collapseTimer);
+        collapseTimer = null;
+      }
+
+      setDockMode('expanded');
+    }
+
+    function setButtonMagnification(button, scale) {
+      const lift = Math.round((scale - 1) * 22);
+      const shadowStrength = Math.min((scale - 1) / 0.65, 1);
+
+      button.style.setProperty('--dock-scale', scale.toFixed(3));
+      button.style.setProperty('--dock-lift', `${lift}px`);
+      button.style.setProperty('--dock-shadow-opacity', shadowStrength.toFixed(3));
+    }
+
+    function updateMagnification() {
+      magnifyFrame = null;
+
+      if (dockMode !== 'expanded') {
+        return;
+      }
+
+      buttons.forEach((button) => {
+        const rect = button.getBoundingClientRect();
+        const iconCenterX = rect.left + rect.width / 2;
+        const distance = Math.abs(pointerX - iconCenterX);
+        const scale = Math.max(1, 1.65 - distance / 115);
+
+        setButtonMagnification(button, scale);
+      });
+    }
+
+    function scheduleMagnification(event) {
+      if (dockMode !== 'expanded') {
+        return;
+      }
+
+      pointerX = event.clientX;
+
+      if (magnifyFrame) {
+        return;
+      }
+
+      magnifyFrame = requestAnimationFrame(updateMagnification);
+    }
+
+    function resetMagnification() {
+      if (magnifyFrame) {
+        cancelAnimationFrame(magnifyFrame);
+        magnifyFrame = null;
+      }
+
+      buttons.forEach((button) => {
+        setButtonMagnification(button, 1);
+      });
+    }
+
+    function clearSwitcherTimers() {
+      if (switcherTimer) {
+        clearTimeout(switcherTimer);
+        switcherTimer = null;
+      }
+
+      if (switcherHideTimer) {
+        clearTimeout(switcherHideTimer);
+        switcherHideTimer = null;
+      }
+    }
+
+    function hideWindowSwitcherSoon() {
+      if (switcherTimer) {
+        clearTimeout(switcherTimer);
+        switcherTimer = null;
+      }
+
+      if (switcherHideTimer) {
+        clearTimeout(switcherHideTimer);
+      }
+
+      switcherHideTimer = setTimeout(() => {
+        windowSwitcher.classList.add('is-hidden');
+        windowSwitcher.replaceChildren();
+        activeSwitcherButton = null;
+        scheduleCollapse();
+      }, 160);
+    }
+
+    function positionWindowSwitcher(button) {
+      const dockRect = dock.getBoundingClientRect();
+      const buttonRect = button.getBoundingClientRect();
+      const switcherWidth = 260;
+      const left = Math.max(
+        10,
+        Math.min(
+          buttonRect.left - dockRect.left + buttonRect.width / 2 - switcherWidth / 2,
+          dockRect.width - switcherWidth - 10
+        )
+      );
+
+      windowSwitcher.style.left = `${left}px`;
+      windowSwitcher.style.bottom = `${dockRect.height + 12}px`;
+    }
+
+    function dedupeWindows(windows) {
+      const seen = new Set();
+
+      return (windows || []).filter((windowInfo) => {
+        const key = `${windowInfo.handle}:${windowInfo.title}`;
+
+        if (seen.has(key)) {
+          return false;
+        }
+
+        seen.add(key);
+        return true;
+      });
+    }
+
+    function getCachedWindows(appName) {
+      const cached = switcherCache.get(appName);
+
+      if (!cached || Date.now() - cached.updatedAt > switcherCacheMaxAge) {
+        return null;
+      }
+
+      return cached.windows;
+    }
+
+    function setCachedWindows(appName, windows) {
+      switcherCache.set(appName, {
+        windows: dedupeWindows(windows),
+        updatedAt: Date.now()
+      });
+    }
+
+    function hasWindowListChanged(oldWindows, newWindows) {
+      return JSON.stringify(oldWindows || []) !== JSON.stringify(newWindows || []);
+    }
+
+    function renderWindowSwitcher(button, windows) {
+      const dedupedWindows = dedupeWindows(windows);
+
+      if (!dedupedWindows || dedupedWindows.length <= 1) {
+        windowSwitcher.classList.add('is-hidden');
+        windowSwitcher.replaceChildren();
+        return;
+      }
+
+      windowSwitcher.replaceChildren();
+      positionWindowSwitcher(button);
+
+      dedupedWindows.forEach((windowInfo) => {
+        const item = document.createElement('button');
+        item.className = 'window-switcher-item';
+        item.type = 'button';
+        item.title = windowInfo.title;
+        item.textContent = windowInfo.title;
+
+        item.addEventListener('click', async () => {
+          let focused = await window.dockApi.focusWindow(windowInfo.handle);
+
+          if (!focused) {
+            const appName = activeSwitcherButton?.dataset.target;
+
+            if (appName) {
+              const refreshedWindows = dedupeWindows(await window.dockApi.getAppWindows(appName));
+              setCachedWindows(appName, refreshedWindows);
+              const matchingWindow = refreshedWindows.find((candidate) => candidate.title === windowInfo.title);
+
+              if (matchingWindow) {
+                focused = await window.dockApi.focusWindow(matchingWindow.handle);
+              }
+            }
+          }
+
+          windowSwitcher.classList.add('is-hidden');
+          windowSwitcher.replaceChildren();
+        });
+
+        windowSwitcher.appendChild(item);
+      });
+
+      windowSwitcher.classList.remove('is-hidden');
+    }
+
+    function showWindowSwitcherAfterDelay(button) {
+      if (dockMode !== 'expanded') {
+        return;
+      }
+
+      const appName = button.dataset.target;
+
+      if (!switcherApps.has(appName)) {
+        return;
+      }
+
+      clearSwitcherTimers();
+      activeSwitcherButton = button;
+      const cachedWindows = getCachedWindows(appName);
+
+      if (cachedWindows) {
+        renderWindowSwitcher(button, cachedWindows);
+      }
+
+      switcherTimer = setTimeout(async () => {
+        const requestId = ++activeSwitcherRequest;
+
+        try {
+          const oldWindows = getCachedWindows(appName);
+          const windows = dedupeWindows(await window.dockApi.getAppWindows(appName));
+
+          setCachedWindows(appName, windows);
+
+          if (requestId === activeSwitcherRequest && activeSwitcherButton === button && hasWindowListChanged(oldWindows, windows)) {
+            renderWindowSwitcher(button, windows);
+          } else if (requestId === activeSwitcherRequest && activeSwitcherButton === button && !oldWindows) {
+            renderWindowSwitcher(button, windows);
+          }
+        } catch (error) {
+          console.error('Could not load app windows:', error);
+        }
+      }, cachedWindows ? 0 : switcherHoverDelay);
+    }
+
+    async function loadDockIcons() {
+      const icons = await window.dockApi.getIcons();
+
+      Object.entries(icons).forEach(([target, iconDataUrl]) => {
+        const icon = document.querySelector(`[data-icon="${target}"]`);
+
+        if (icon && iconDataUrl) {
+          icon.src = iconDataUrl;
+          icon.classList.add('is-loaded');
+        }
+      });
+    }
+
+    buttons.forEach((button) => {
+      button.addEventListener('click', async () => {
+        if (dockMode !== 'expanded') {
+          return;
+        }
+
+        const target = button.dataset.target;
+
+        try {
+          await window.dockApi.launch(target);
+
+          if (switcherApps.has(target)) {
+            window.dockApi.getAppWindows(target)
+              .then((windows) => setCachedWindows(target, windows))
+              .catch((error) => {
+                console.error('Could not refresh app window cache:', error);
+              });
+          }
+        } catch (error) {
+          console.error('Dock action failed:', error);
+        }
+      });
+
+      button.addEventListener('mouseenter', () => {
+        showWindowSwitcherAfterDelay(button);
+      });
+
+      button.addEventListener('mouseleave', () => {
+        if (switcherApps.has(button.dataset.target)) {
+          hideWindowSwitcherSoon();
+        }
+      });
+    });
+
+    dockPill.addEventListener('mouseenter', expandDock);
+    dockPill.addEventListener('focus', expandDock);
+    dockShell.addEventListener('mouseenter', () => {
+      pointerInsideDock = true;
+    });
+    dockShell.addEventListener('mouseleave', () => {
+      pointerInsideDock = false;
+      resetMagnification();
+      hideWindowSwitcherSoon();
+      scheduleCollapse();
+    });
+
+    appIconContainer.addEventListener('mousemove', scheduleMagnification);
+    appIconContainer.addEventListener('mouseleave', resetMagnification);
+
+    windowSwitcher.addEventListener('mouseenter', () => {
+      pointerInsideSwitcher = true;
+      clearSwitcherTimers();
+      expandDock();
+    });
+    windowSwitcher.addEventListener('mouseleave', () => {
+      pointerInsideSwitcher = false;
+      hideWindowSwitcherSoon();
+      scheduleCollapse();
+    });
+
+    mediaControls.forEach((button) => {
+      button.addEventListener('click', async () => {
+        if (dockMode !== 'expanded') {
+          return;
+        }
+
+        try {
+          await window.dockApi.controlMedia(button.dataset.mediaAction);
+        } catch (error) {
+          console.error('Media control failed:', error);
+        }
+      });
+    });
+
+    function updateTime() {
+      timeValue.textContent = new Intl.DateTimeFormat([], {
+        hour: 'numeric',
+        minute: '2-digit'
+      }).format(new Date());
+    }
+
+    async function setupBatteryMonitor() {
+      if (!navigator.getBattery) {
+        batteryValue.textContent = 'N/A';
+        batteryStatus.className = 'battery-unavailable';
+        return;
+      }
+
+      try {
+        batteryManager = await navigator.getBattery();
+        updateBattery();
+        batteryManager.addEventListener('levelchange', updateBattery);
+        batteryManager.addEventListener('chargingchange', updateBattery);
+      } catch (error) {
+        batteryValue.textContent = 'N/A';
+        batteryStatus.className = 'battery-unavailable';
+        console.error('Battery API is unavailable:', error);
+      }
+    }
+
+    function updateBattery() {
+      if (!batteryManager) {
+        return;
+      }
+
+      const percent = Math.round(batteryManager.level * 100);
+      const chargingText = batteryManager.charging ? ' CHG' : '';
+
+      batteryValue.textContent = `${percent}%${chargingText}`;
+      batteryStatus.className = batteryManager.charging
+        ? 'battery-charging'
+        : percent <= 20
+          ? 'battery-low'
+          : 'battery-normal';
+    }
+
+    async function updateSystemStats() {
+      updateTime();
+
+      try {
+        const stats = await window.dockApi.getSystemStats();
+
+        cpuValue.textContent = `${stats.cpu}%`;
+        ramValue.textContent = `${stats.ram}%`;
+      } catch (error) {
+        console.error('Could not load system stats:', error);
+      }
+
+      updateBattery();
+    }
+
+    function updateMediaWidget(state) {
+      const hasMedia = Boolean(state && state.available);
+
+      mediaWidget.classList.toggle('is-empty', !hasMedia);
+      mediaWidget.classList.toggle('is-playing', Boolean(state && state.isPlaying));
+      mediaTitle.textContent = hasMedia ? state.title : 'No media playing';
+      mediaArtist.textContent = hasMedia
+        ? [state.artist, state.sourceAppId].filter(Boolean).join(' - ')
+        : '';
+      playPauseButton.innerHTML = state && state.isPlaying ? '&#10074;&#10074;' : '&#9654;';
+
+      mediaControls.forEach((button) => {
+        button.disabled = !hasMedia;
+      });
+    }
+
+    loadDockIcons().catch((error) => {
+      console.error('Could not load dock icons:', error);
+    });
+
+    window.dockApi.onMediaUpdated(updateMediaWidget);
+    window.dockApi.getMediaState()
+      .then(updateMediaWidget)
+      .catch((error) => {
+        console.error('Could not load media state:', error);
+      });
+
+    setupBatteryMonitor();
+    updateSystemStats();
+    setInterval(updateSystemStats, 1000);
+  </script>
+</body>
+</html>

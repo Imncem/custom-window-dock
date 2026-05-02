@@ -1,0 +1,58 @@
+{
+  "name": "custom-windows-dock",
+  "version": "1.0.0",
+  "description": "A safe floating Windows desktop dock built with Electron.",
+  "productName": "Custom Windows Dock",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win portable",
+    "dist": "electron-builder"
+  },
+  "keywords": [
+    "electron",
+    "windows",
+    "dock",
+    "launcher"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^41.3.0",
+    "electron-builder": "^26.8.1"
+  },
+  "build": {
+    "appId": "com.customdock.windows",
+    "productName": "Custom Windows Dock",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "mediaWorker.js",
+      "preload.js",
+      "index.html",
+      "style.css",
+      "assets/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "mediaWorker.js",
+      "node_modules/@coooookies/windows-smtc-monitor*/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-${version}-portable.${ext}"
+    }
+  },
+  "dependencies": {
+    "@coooookies/windows-smtc-monitor": "^1.0.12"
+  }
+}
