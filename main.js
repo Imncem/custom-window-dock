@@ -24,7 +24,15 @@ const launcherPaths = {
 const taskbarApps = {
   chrome: ['chrome', 'chrome.exe'],
   vscode: ['code', 'code.exe'],
+  laragon: ['laragon', 'laragon.exe'],
   opera: ['opera', 'opera.exe']
+};
+
+const dockAppProcessNames = {
+  chrome: ['chrome'],
+  vscode: ['code'],
+  laragon: ['laragon'],
+  opera: ['opera']
 };
 
 // Custom icons are loaded first when these files exist.
@@ -37,14 +45,24 @@ const customIconPaths = {
 };
 
 const dockWindowSizes = {
-  collapsed: { width: 150, height: 50 },
-  expanded: { width: 1040, height: 230 }
+  horizontal: {
+    collapsed: { width: 150, height: 50 },
+    expanded: { width: 1040, height: 230 }
+  },
+  vertical: {
+    collapsed: { width: 50, height: 150 },
+    // The visible vertical dock is narrow; extra transparent width gives room
+    // for the hover window switcher beside the rail.
+    expanded: { width: 360, height: 720 }
+  }
 };
 
 let dockWindow;
 let currentDockMode = 'collapsed';
+let currentDockPlacement = { edge: 'bottom', anchor: null, displayId: null };
 let isChangingDockBounds = false;
 let saveDockBoundsTimer = null;
+let snapDockTimer = null;
 let previousCpuTimes = getCpuTimes();
 let mediaWorker = null;
 let currentMediaState = {
@@ -103,8 +121,192 @@ function getRamUsagePercent() {
   return Math.round((usedMemory / totalMemory) * 100);
 }
 
+function normalizeProcessName(name) {
+  return String(name || '').replace(/\.exe$/i, '').toLowerCase();
+}
+
+function getAppNameForProcess(processName) {
+  const normalizedProcessName = normalizeProcessName(processName);
+
+  return Object.entries(dockAppProcessNames).find(([_appName, processNames]) => (
+    processNames.some((name) => normalizeProcessName(name) === normalizedProcessName)
+  ))?.[0] || null;
+}
+
+function getDockAppStatus() {
+  const quotedProcessNames = Object.values(dockAppProcessNames)
+    .flat()
+    .map(normalizeProcessName)
+    .filter(Boolean)
+    .map((name) => `'${name.replace(/'/g, "''")}'`)
+    .join(',');
+
+  const command = `
+    Add-Type -TypeDefinition @"
+      using System;
+      using System.Runtime.InteropServices;
+
+      public static class ForegroundWindowTools {
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+      }
+"@
+
+    $targetNames = @(${quotedProcessNames}) | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique;
+    $running = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      $targetNames -contains $_.ProcessName.ToLowerInvariant()
+    } | Select-Object -ExpandProperty ProcessName -Unique;
+
+    $foregroundProcessName = $null;
+    $foregroundHandle = [ForegroundWindowTools]::GetForegroundWindow();
+    if ($foregroundHandle -ne [IntPtr]::Zero) {
+      [uint32]$foregroundProcessId = 0;
+      [ForegroundWindowTools]::GetWindowThreadProcessId($foregroundHandle, [ref]$foregroundProcessId) | Out-Null;
+      if ($foregroundProcessId -gt 0) {
+        try {
+          $foregroundProcessName = (Get-Process -Id $foregroundProcessId -ErrorAction Stop).ProcessName;
+        } catch {}
+      }
+    }
+
+    [PSCustomObject]@{
+      runningProcessNames = @($running);
+      activeProcessName = $foregroundProcessName;
+    } | ConvertTo-Json -Compress
+  `;
+
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', command], (error, stdout) => {
+      const fallback = {
+        running: Object.fromEntries(Object.keys(dockAppProcessNames).map((appName) => [appName, false])),
+        active: null
+      };
+
+      if (error || !stdout.trim()) {
+        resolve(fallback);
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdout);
+        const runningProcessNames = Array.isArray(parsed.runningProcessNames)
+          ? parsed.runningProcessNames
+          : [parsed.runningProcessNames].filter(Boolean);
+        const runningNames = new Set(runningProcessNames.map(normalizeProcessName));
+        const active = getAppNameForProcess(parsed.activeProcessName);
+
+        resolve({
+          running: Object.fromEntries(Object.entries(dockAppProcessNames).map(([appName, processNames]) => [
+            appName,
+            processNames.some((name) => runningNames.has(normalizeProcessName(name)))
+          ])),
+          active
+        });
+      } catch (_error) {
+        resolve(fallback);
+      }
+    });
+  });
+}
+
+function parseNetshWlanInterfaces(output) {
+  const details = {
+    state: 'unknown',
+    connected: false,
+    ssid: '',
+    signal: null,
+    interfaceName: '',
+    localIp: '',
+    available: false
+  };
+
+  output.split(/\r?\n/).forEach((line) => {
+    const match = line.match(/^\s*([^:]+?)\s*:\s*(.*?)\s*$/);
+
+    if (!match) {
+      return;
+    }
+
+    const key = match[1].trim().toLowerCase();
+    const value = match[2].trim();
+
+    if (key === 'name') {
+      details.interfaceName = value;
+    } else if (key === 'state') {
+      details.state = value || 'unknown';
+      details.connected = /connected/i.test(value);
+      details.available = true;
+    } else if (key === 'ssid' && !key.includes('bssid')) {
+      details.ssid = value;
+    } else if (key === 'signal') {
+      const signal = Number.parseInt(value, 10);
+      details.signal = Number.isFinite(signal) ? signal : null;
+    }
+  });
+
+  return details;
+}
+
+function parseIpConfigLocalIp(output, interfaceName) {
+  if (!interfaceName) {
+    return '';
+  }
+
+  const lines = output.split(/\r?\n/);
+  const interfaceNeedle = interfaceName.toLowerCase();
+  let insideTargetInterface = false;
+
+  for (const line of lines) {
+    const adapterMatch = line.match(/^(.+adapter\s+(.+):)\s*$/i);
+
+    if (adapterMatch) {
+      insideTargetInterface = adapterMatch[2].toLowerCase().includes(interfaceNeedle);
+      continue;
+    }
+
+    if (!insideTargetInterface) {
+      continue;
+    }
+
+    const ipMatch = line.match(/IPv4 Address[^:]*:\s*([0-9.]+)/i);
+
+    if (ipMatch) {
+      return ipMatch[1];
+    }
+  }
+
+  return '';
+}
+
+function getWifiStatus() {
+  return new Promise((resolve) => {
+    execFile('netsh.exe', ['wlan', 'show', 'interfaces'], { windowsHide: true }, (netshError, netshStdout) => {
+      const status = netshError
+        ? {
+            state: 'unknown',
+            connected: false,
+            ssid: '',
+            signal: null,
+            interfaceName: '',
+            localIp: '',
+            available: false
+          }
+        : parseNetshWlanInterfaces(netshStdout);
+
+      execFile('ipconfig.exe', [], { windowsHide: true }, (_ipError, ipStdout) => {
+        status.localIp = parseIpConfigLocalIp(ipStdout || '', status.interfaceName);
+        resolve(status);
+      });
+    });
+  });
+}
+
 function createDockWindow() {
-  const { width, height, x, y } = getInitialCollapsedBounds();
+  currentDockPlacement = getInitialDockPlacement();
+  const { width, height, x, y } = getBoundsForPlacement('collapsed', currentDockPlacement);
 
   dockWindow = new BrowserWindow({
     width,
@@ -132,13 +334,14 @@ function createDockWindow() {
 
   dockWindow.once('ready-to-show', () => {
     dockWindow.show();
+    sendPlacementToRenderer();
   });
 
-  // The drag handle moves the frameless window. Save only collapsed bounds so
-  // the next launch restores the small pill/handle where the user left it.
+  // The drag handle moves the frameless window. When movement stops, treat it
+  // as drag release, snap to the nearest edge, and persist that edge placement.
   dockWindow.on('move', () => {
     if (currentDockMode === 'collapsed' && !isChangingDockBounds) {
-      scheduleSaveCollapsedBounds();
+      scheduleSnapAfterDrag();
     }
   });
 }
@@ -151,6 +354,14 @@ function getBottomCenterBounds(width, height) {
     x: Math.round(workArea.x + (workArea.width - width) / 2),
     y: Math.round(workArea.y + workArea.height - height - 12)
   };
+}
+
+function getEdgeOrientation(edge) {
+  return edge === 'left' || edge === 'right' ? 'vertical' : 'horizontal';
+}
+
+function getSizeForMode(mode, edge = currentDockPlacement.edge) {
+  return dockWindowSizes[getEdgeOrientation(edge)][mode];
 }
 
 function getDockConfigPath() {
@@ -173,29 +384,24 @@ function writeDockConfig(config) {
   }
 }
 
-function isValidBounds(bounds) {
-  return bounds &&
-    Number.isFinite(bounds.x) &&
-    Number.isFinite(bounds.y) &&
-    Number.isFinite(bounds.width) &&
-    Number.isFinite(bounds.height);
+function isValidPlacement(placement) {
+  return placement &&
+    ['bottom', 'top', 'left', 'right'].includes(placement.edge) &&
+    Number.isFinite(placement.anchor);
 }
 
-function isBoundsOnAnyDisplay(bounds) {
-  return screen.getAllDisplays().some(({ workArea }) => {
-    const overlapWidth = Math.min(bounds.x + bounds.width, workArea.x + workArea.width) - Math.max(bounds.x, workArea.x);
-    const overlapHeight = Math.min(bounds.y + bounds.height, workArea.y + workArea.height) - Math.max(bounds.y, workArea.y);
+function getDisplayForPlacement(placement) {
+  const savedDisplay = screen.getAllDisplays().find((display) => display.id === placement.displayId);
 
-    return overlapWidth >= 40 && overlapHeight >= 30;
-  });
+  return savedDisplay || screen.getPrimaryDisplay();
 }
 
-function constrainBoundsToDisplay(bounds) {
+function constrainBoundsToDisplay(bounds, display = null) {
   const centerPoint = {
     x: Math.round(bounds.x + bounds.width / 2),
     y: Math.round(bounds.y + bounds.height / 2)
   };
-  const { workArea } = screen.getDisplayNearestPoint(centerPoint);
+  const { workArea } = display || screen.getDisplayNearestPoint(centerPoint);
 
   return {
     x: Math.min(Math.max(bounds.x, workArea.x), workArea.x + workArea.width - bounds.width),
@@ -205,84 +411,164 @@ function constrainBoundsToDisplay(bounds) {
   };
 }
 
-function getInitialCollapsedBounds() {
-  const { width, height } = dockWindowSizes.collapsed;
-  const savedBounds = readDockConfig().collapsedBounds;
-
-  if (isValidBounds(savedBounds)) {
-    const candidateBounds = {
-      x: Math.round(savedBounds.x),
-      y: Math.round(savedBounds.y),
-      width,
-      height
-    };
-
-    if (isBoundsOnAnyDisplay(candidateBounds)) {
-      return constrainBoundsToDisplay(candidateBounds);
-    }
-  }
+function getDefaultDockPlacement() {
+  const { workArea, id } = screen.getPrimaryDisplay();
 
   return {
-    ...getBottomCenterBounds(width, height),
-    width,
-    height
+    edge: 'bottom',
+    anchor: Math.round(workArea.x + workArea.width / 2),
+    displayId: id
   };
 }
 
-function getBoundsForMode(mode) {
-  const { width, height } = dockWindowSizes[mode];
-  const currentBounds = dockWindow.getBounds();
-  const nextBounds = {
-    x: Math.round(currentBounds.x + currentBounds.width / 2 - width / 2),
-    y: Math.round(currentBounds.y + currentBounds.height - height),
-    width,
-    height
-  };
+function getInitialDockPlacement() {
+  const savedPlacement = readDockConfig().placement;
 
-  return constrainBoundsToDisplay(nextBounds);
-}
-
-function saveCollapsedBounds() {
-  if (!dockWindow) {
-    return;
+  if (isValidPlacement(savedPlacement)) {
+    return {
+      edge: savedPlacement.edge,
+      anchor: Math.round(savedPlacement.anchor),
+      displayId: savedPlacement.displayId || null
+    };
   }
 
-  const bounds = dockWindow.getBounds();
+  return getDefaultDockPlacement();
+}
+
+function clampAnchorForEdge(edge, anchor, display, size) {
+  const { workArea } = display;
+
+  if (getEdgeOrientation(edge) === 'horizontal') {
+    return Math.min(
+      Math.max(anchor, workArea.x + size.width / 2),
+      workArea.x + workArea.width - size.width / 2
+    );
+  }
+
+  return Math.min(
+    Math.max(anchor, workArea.y + size.height / 2),
+    workArea.y + workArea.height - size.height / 2
+  );
+}
+
+function getBoundsForPlacement(mode, placement) {
+  const edge = placement.edge;
+  const size = getSizeForMode(mode, edge);
+  const display = getDisplayForPlacement(placement);
+  const { workArea } = display;
+  const edgeGap = 12;
+  const anchor = clampAnchorForEdge(edge, placement.anchor, display, size);
+  let x;
+  let y;
+
+  switch (edge) {
+    case 'top':
+      x = Math.round(anchor - size.width / 2);
+      y = workArea.y + edgeGap;
+      break;
+    case 'left':
+      x = workArea.x + edgeGap;
+      y = Math.round(anchor - size.height / 2);
+      break;
+    case 'right':
+      x = workArea.x + workArea.width - size.width - edgeGap;
+      y = Math.round(anchor - size.height / 2);
+      break;
+    case 'bottom':
+    default:
+      x = Math.round(anchor - size.width / 2);
+      y = workArea.y + workArea.height - size.height - edgeGap;
+      break;
+  }
+
+  return constrainBoundsToDisplay({ x, y, ...size }, display);
+}
+
+function getPlacementFromBounds(bounds) {
+  const centerPoint = {
+    x: Math.round(bounds.x + bounds.width / 2),
+    y: Math.round(bounds.y + bounds.height / 2)
+  };
+  const display = screen.getDisplayNearestPoint(centerPoint);
+  const { workArea } = display;
+  const distances = {
+    top: Math.abs(bounds.y - workArea.y),
+    bottom: Math.abs(workArea.y + workArea.height - (bounds.y + bounds.height)),
+    left: Math.abs(bounds.x - workArea.x),
+    right: Math.abs(workArea.x + workArea.width - (bounds.x + bounds.width))
+  };
+  const edge = Object.entries(distances)
+    .sort((first, second) => first[1] - second[1])[0][0];
+
+  return {
+    edge,
+    anchor: edge === 'left' || edge === 'right' ? centerPoint.y : centerPoint.x,
+    displayId: display.id
+  };
+}
+
+function saveDockPlacement() {
   const config = readDockConfig();
 
-  config.collapsedBounds = {
-    x: bounds.x,
-    y: bounds.y
-  };
+  config.placement = currentDockPlacement;
 
   writeDockConfig(config);
 }
 
-function scheduleSaveCollapsedBounds() {
+function scheduleSaveDockPlacement() {
   if (saveDockBoundsTimer) {
     clearTimeout(saveDockBoundsTimer);
   }
 
-  saveDockBoundsTimer = setTimeout(saveCollapsedBounds, 250);
+  saveDockBoundsTimer = setTimeout(saveDockPlacement, 250);
+}
+
+function sendPlacementToRenderer() {
+  if (!dockWindow || dockWindow.webContents.isDestroyed()) {
+    return;
+  }
+
+  dockWindow.webContents.send('dock:placement-updated', {
+    edge: currentDockPlacement.edge,
+    orientation: getEdgeOrientation(currentDockPlacement.edge)
+  });
+}
+
+function scheduleSnapAfterDrag() {
+  if (snapDockTimer) {
+    clearTimeout(snapDockTimer);
+  }
+
+  snapDockTimer = setTimeout(() => {
+    if (!dockWindow || currentDockMode !== 'collapsed') {
+      return;
+    }
+
+    currentDockPlacement = getPlacementFromBounds(dockWindow.getBounds());
+    setDockMode('collapsed');
+    scheduleSaveDockPlacement();
+    sendPlacementToRenderer();
+  }, 220);
 }
 
 function setDockMode(mode) {
-  if (!dockWindow || !dockWindowSizes[mode]) {
+  if (!dockWindow || !['collapsed', 'expanded'].includes(mode)) {
     return;
   }
 
   currentDockMode = mode;
-  const nextBounds = getBoundsForMode(mode);
+  const nextBounds = getBoundsForPlacement(mode, currentDockPlacement);
 
   isChangingDockBounds = true;
   dockWindow.setBounds(nextBounds, true);
   dockWindow.setAlwaysOnTop(true, 'screen-saver');
+  sendPlacementToRenderer();
 
   setTimeout(() => {
     isChangingDockBounds = false;
 
     if (currentDockMode === 'collapsed') {
-      saveCollapsedBounds();
+      saveDockPlacement();
     }
   }, 100);
 }
@@ -739,9 +1025,18 @@ ipcMain.handle('dock:get-system-stats', () => ({
   ram: getRamUsagePercent()
 }));
 
+ipcMain.handle('dock:get-app-status', async () => getDockAppStatus());
+
+ipcMain.handle('dock:get-wifi-status', async () => getWifiStatus());
+
 ipcMain.handle('dock:set-mode', (_event, mode) => {
   setDockMode(mode);
 });
+
+ipcMain.handle('dock:get-placement', () => ({
+  edge: currentDockPlacement.edge,
+  orientation: getEdgeOrientation(currentDockPlacement.edge)
+}));
 
 ipcMain.handle('dock:get-app-windows', async (_event, appName) => getSwitcherWindows(appName));
 
@@ -778,6 +1073,12 @@ ipcMain.handle('dock:media-control', (_event, action) => {
 app.whenReady().then(() => {
   startMediaMonitor();
   createDockWindow();
+
+  screen.on('display-metrics-changed', () => {
+    if (dockWindow) {
+      setDockMode(currentDockMode);
+    }
+  });
 });
 
 app.on('window-all-closed', () => {

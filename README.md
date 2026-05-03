@@ -93,7 +93,12 @@ If Windows does not report an active media session, the widget shows `No media p
 
 The dock starts as a small pill at the bottom center of the screen. Hover over the pill to expand the full dock. When the cursor leaves the dock, it waits briefly and shrinks back into the pill.
 
-Collapsed mode also has a small drag handle beside the pill. Drag the handle to move the dock without expanding it. The dock saves the collapsed position and restores it on the next launch. If the saved position is no longer visible, the dock resets to a safe bottom-center position.
+Collapsed mode also has a small drag handle beside the pill. Drag the handle to move the dock without expanding it. When movement stops, the dock snaps to the nearest screen edge and saves that edge placement for the next launch.
+
+The dock adapts to the snapped edge:
+
+- Top or bottom: horizontal pill and horizontal expanded dock
+- Left or right: vertical pill and vertical expanded dock
 
 The shrink/expand behavior only changes the custom Electron dock window. It does not change the real Windows taskbar.
 

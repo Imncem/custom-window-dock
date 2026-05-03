@@ -30,6 +30,26 @@ body {
   overflow: visible;
 }
 
+.dock-shell.edge-bottom {
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.dock-shell.edge-top {
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.dock-shell.edge-left {
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.dock-shell.edge-right {
+  align-items: center;
+  justify-content: flex-end;
+}
+
 .collapsed-controls {
   position: absolute;
   bottom: 0;
@@ -40,6 +60,25 @@ body {
   gap: 8px;
   transform: translateX(-50%);
   -webkit-app-region: no-drag;
+}
+
+.dock-shell.edge-top .collapsed-controls {
+  top: 0;
+  bottom: auto;
+}
+
+.dock-shell.edge-left .collapsed-controls,
+.dock-shell.edge-right .collapsed-controls {
+  top: 50%;
+  bottom: auto;
+  left: 0;
+  flex-direction: column;
+  transform: translateY(-50%);
+}
+
+.dock-shell.edge-right .collapsed-controls {
+  right: 0;
+  left: auto;
 }
 
 .dock-drag-handle {
@@ -60,6 +99,13 @@ body {
   -webkit-backdrop-filter: blur(18px);
   cursor: grab;
   -webkit-app-region: drag;
+}
+
+.dock-shell.dock-vertical .dock-drag-handle {
+  grid-template-columns: repeat(3, 4px);
+  grid-template-rows: repeat(2, 4px);
+  width: 40px;
+  height: 34px;
 }
 
 .dock-drag-handle:active {
@@ -97,6 +143,12 @@ body {
     background-color 160ms ease,
     box-shadow 160ms ease;
   -webkit-app-region: no-drag;
+}
+
+.dock-shell.dock-vertical .dock-pill {
+  flex-direction: column;
+  width: 40px;
+  height: 90px;
 }
 
 .dock-pill:hover,
@@ -143,6 +195,16 @@ body {
   -webkit-app-region: no-drag;
 }
 
+.dock-shell.dock-vertical .dock {
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 106px;
+  height: 690px;
+  padding: 10px 9px;
+  border-radius: 24px;
+}
+
 .dock-content {
   pointer-events: none;
   opacity: 0;
@@ -153,6 +215,16 @@ body {
     transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.dock-shell.dock-vertical.edge-left .dock-content {
+  transform: translateX(-12px) scale(0.96);
+  transform-origin: left center;
+}
+
+.dock-shell.dock-vertical.edge-right .dock-content {
+  transform: translateX(12px) scale(0.96);
+  transform-origin: right center;
+}
+
 .dock-shell.collapsed .dock-content {
   display: none;
 }
@@ -160,7 +232,7 @@ body {
 .dock-shell.expanded.content-visible .dock-content {
   pointer-events: auto;
   opacity: 1;
-  transform: translateY(0) scale(1);
+  transform: translate(0, 0) scale(1);
 }
 
 .dock-apps {
@@ -171,9 +243,14 @@ body {
   overflow: visible;
 }
 
+.dock-shell.dock-vertical .dock-apps {
+  flex-direction: column;
+}
+
 .dock-button {
   --dock-scale: 1;
-  --dock-lift: 0px;
+  --dock-lift-x: 0px;
+  --dock-lift-y: 0px;
   --dock-shadow-opacity: 0;
 
   display: grid;
@@ -186,7 +263,7 @@ body {
   color: #f4f7fb;
   letter-spacing: 0;
   cursor: pointer;
-  transform: scale(var(--dock-scale)) translateY(calc(var(--dock-lift) * -1));
+  transform: scale(var(--dock-scale)) translate(var(--dock-lift-x), var(--dock-lift-y));
   transform-origin: center bottom;
   transition:
     transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
@@ -196,6 +273,18 @@ body {
   will-change: transform;
   overflow: visible;
   -webkit-app-region: no-drag;
+}
+
+.dock-shell.edge-top .dock-button {
+  transform-origin: center top;
+}
+
+.dock-shell.edge-left .dock-button {
+  transform-origin: left center;
+}
+
+.dock-shell.edge-right .dock-button {
+  transform-origin: right center;
 }
 
 .dock-icon {
@@ -291,8 +380,73 @@ body {
     0 18px 34px rgba(120, 190, 255, calc(var(--dock-shadow-opacity) * 0.28));
 }
 
+.dock-button.is-active {
+  border-color: rgba(124, 200, 255, 0.68);
+  background: rgba(124, 200, 255, 0.22);
+  box-shadow:
+    0 10px 22px rgba(0, 0, 0, 0.22),
+    0 0 0 1px rgba(124, 200, 255, 0.22),
+    0 0 20px rgba(124, 200, 255, 0.22);
+}
+
+.running-indicator {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  z-index: 4;
+  width: 14px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(151, 215, 255, 0.94);
+  box-shadow: 0 0 10px rgba(120, 190, 255, 0.44);
+  opacity: 0;
+  transform: translateX(-50%) translateY(3px) scaleX(0.5);
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+  pointer-events: none;
+}
+
+.dock-button.is-running .running-indicator {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scaleX(1);
+}
+
+.dock-shell.edge-top .running-indicator {
+  top: 4px;
+  bottom: auto;
+  transform: translateX(-50%) translateY(-3px) scaleX(0.5);
+}
+
+.dock-shell.edge-top .dock-button.is-running .running-indicator {
+  transform: translateX(-50%) translateY(0) scaleX(1);
+}
+
+.dock-shell.edge-left .running-indicator,
+.dock-shell.edge-right .running-indicator {
+  top: 50%;
+  bottom: auto;
+  left: auto;
+  width: 3px;
+  height: 14px;
+  transform: translateY(-50%) scaleY(0.5);
+}
+
+.dock-shell.edge-left .running-indicator {
+  left: 4px;
+}
+
+.dock-shell.edge-right .running-indicator {
+  right: 4px;
+}
+
+.dock-shell.edge-left .dock-button.is-running .running-indicator,
+.dock-shell.edge-right .dock-button.is-running .running-indicator {
+  transform: translateY(-50%) scaleY(1);
+}
+
 .dock-button:active {
-  transform: scale(calc(var(--dock-scale) * 0.96)) translateY(calc(var(--dock-lift) * -0.8));
+  transform: scale(calc(var(--dock-scale) * 0.96)) translate(calc(var(--dock-lift-x) * 0.8), calc(var(--dock-lift-y) * 0.8));
 }
 
 .dock-button:focus-visible {
@@ -323,7 +477,7 @@ body {
   justify-content: flex-end;
   gap: 6px;
   min-width: 0;
-  max-width: 270px;
+  max-width: 342px;
   height: 42px;
   padding: 0 10px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -342,6 +496,174 @@ body {
     box-shadow 180ms ease;
   will-change: transform;
   -webkit-app-region: no-drag;
+}
+
+.dock-shell.dock-vertical .system-monitor {
+  flex-direction: column;
+  justify-content: center;
+  width: 86px;
+  max-width: 86px;
+  height: auto;
+  min-height: 174px;
+  padding: 9px 6px;
+  gap: 4px;
+  white-space: normal;
+  text-align: center;
+}
+
+.dock-shell.dock-vertical .monitor-divider {
+  width: 28px;
+  height: 1px;
+}
+
+.wifi-status {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: rgba(244, 247, 251, 0.8);
+  outline: none;
+  cursor: default;
+}
+
+.dock-shell.dock-vertical .wifi-status {
+  justify-content: center;
+}
+
+.wifi-icon {
+  position: relative;
+  display: inline-block;
+  width: 13px;
+  height: 10px;
+}
+
+.wifi-icon::before,
+.wifi-icon::after {
+  position: absolute;
+  left: 50%;
+  border: 2px solid currentColor;
+  border-bottom: 0;
+  border-radius: 999px 999px 0 0;
+  content: "";
+  transform: translateX(-50%);
+}
+
+.wifi-icon::before {
+  bottom: 1px;
+  width: 13px;
+  height: 8px;
+  opacity: 0.78;
+}
+
+.wifi-icon::after {
+  bottom: 1px;
+  width: 7px;
+  height: 4px;
+}
+
+.wifi-status::after {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+  transform: translateX(-50%);
+}
+
+.wifi-status.is-connected strong,
+.wifi-status.is-connected {
+  color: #9bdcff;
+}
+
+.wifi-status.is-disconnected strong,
+.wifi-status.is-disconnected {
+  color: #ffb4b4;
+}
+
+.wifi-status.is-unknown strong,
+.wifi-status.is-unknown {
+  color: rgba(244, 247, 251, 0.58);
+}
+
+.wifi-tooltip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 13px);
+  z-index: 30;
+  display: grid;
+  grid-template-columns: auto minmax(86px, 1fr);
+  gap: 6px 10px;
+  width: 210px;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  background: rgba(18, 22, 31, 0.9);
+  box-shadow:
+    0 16px 34px rgba(0, 0, 0, 0.34),
+    0 14px 30px rgba(120, 190, 255, 0.12);
+  color: rgba(244, 247, 251, 0.72);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(6px) scale(0.97);
+  transform-origin: center bottom;
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease;
+}
+
+.wifi-tooltip span {
+  display: contents;
+}
+
+.wifi-tooltip strong {
+  min-width: 0;
+  color: #f4f7fb;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wifi-status:hover .wifi-tooltip,
+.wifi-status:focus-visible .wifi-tooltip {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+.dock-shell.edge-top .wifi-tooltip {
+  top: calc(100% + 13px);
+  bottom: auto;
+  transform-origin: center top;
+}
+
+.dock-shell.edge-left .wifi-tooltip {
+  left: calc(100% + 13px);
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%) translateX(-6px) scale(0.97);
+  transform-origin: left center;
+}
+
+.dock-shell.edge-right .wifi-tooltip {
+  right: calc(100% + 13px);
+  left: auto;
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%) translateX(6px) scale(0.97);
+  transform-origin: right center;
+}
+
+.dock-shell.edge-left .wifi-status:hover .wifi-tooltip,
+.dock-shell.edge-left .wifi-status:focus-visible .wifi-tooltip,
+.dock-shell.edge-right .wifi-status:hover .wifi-tooltip,
+.dock-shell.edge-right .wifi-status:focus-visible .wifi-tooltip {
+  transform: translateY(-50%) translateX(0) scale(1);
 }
 
 .system-monitor:hover {
@@ -373,6 +695,28 @@ body {
     box-shadow 180ms ease;
   will-change: transform;
   -webkit-app-region: no-drag;
+}
+
+.dock-shell.dock-vertical .media-widget {
+  flex-direction: column;
+  width: 86px;
+  height: 132px;
+  padding: 9px 6px;
+  gap: 6px;
+  text-align: center;
+}
+
+.dock-shell.dock-vertical .media-text {
+  width: 100%;
+}
+
+.dock-shell.dock-vertical .media-controls {
+  gap: 3px;
+}
+
+.dock-shell.dock-vertical .media-control {
+  width: 22px;
+  height: 22px;
 }
 
 .media-widget:hover {

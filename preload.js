@@ -7,11 +7,19 @@ contextBridge.exposeInMainWorld('dockApi', {
   launch: (target) => ipcRenderer.invoke('dock:launch', target),
   getIcons: () => ipcRenderer.invoke('dock:get-icons'),
   getSystemStats: () => ipcRenderer.invoke('dock:get-system-stats'),
+  getAppStatus: () => ipcRenderer.invoke('dock:get-app-status'),
+  getWifiStatus: () => ipcRenderer.invoke('dock:get-wifi-status'),
   setDockMode: (mode) => ipcRenderer.invoke('dock:set-mode', mode),
+  getPlacement: () => ipcRenderer.invoke('dock:get-placement'),
   getAppWindows: (appName) => ipcRenderer.invoke('dock:get-app-windows', appName),
   focusWindow: (handle) => ipcRenderer.invoke('dock:focus-window', handle),
   getMediaState: () => ipcRenderer.invoke('dock:get-media-state'),
   controlMedia: (action) => ipcRenderer.invoke('dock:media-control', action),
+  onPlacementUpdated: (callback) => {
+    ipcRenderer.on('dock:placement-updated', (_event, placement) => {
+      callback(placement);
+    });
+  },
   onMediaUpdated: (callback) => {
     ipcRenderer.on('dock:media-updated', (_event, state) => {
       callback(state);

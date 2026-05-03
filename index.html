@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="dock-shell collapsed" aria-label="Custom launcher dock">
+  <main class="dock-shell collapsed edge-bottom dock-horizontal" aria-label="Custom launcher dock">
     <div class="collapsed-controls" aria-label="Collapsed dock controls">
       <div class="dock-drag-handle" aria-label="Drag dock" title="Drag dock">
         <span aria-hidden="true"></span>
@@ -29,18 +29,22 @@
       <section class="dock-apps app-icons" aria-label="Launcher buttons">
         <button class="dock-button" data-target="chrome" aria-label="Open Chrome" title="Chrome">
           <img class="dock-icon" data-icon="chrome" alt="">
+          <span class="running-indicator" aria-hidden="true"></span>
           <span class="sr-only">Chrome</span>
         </button>
         <button class="dock-button" data-target="vscode" aria-label="Open VS Code" title="VS Code">
           <img class="dock-icon" data-icon="vscode" alt="">
+          <span class="running-indicator" aria-hidden="true"></span>
           <span class="sr-only">VS Code</span>
         </button>
         <button class="dock-button" data-target="laragon" aria-label="Open Laragon" title="Laragon">
           <img class="dock-icon" data-icon="laragon" alt="">
+          <span class="running-indicator" aria-hidden="true"></span>
           <span class="sr-only">Laragon</span>
         </button>
         <button class="dock-button" data-target="opera" aria-label="Open Opera" title="Opera">
           <img class="dock-icon" data-icon="opera" alt="">
+          <span class="running-indicator" aria-hidden="true"></span>
           <span class="sr-only">Opera</span>
         </button>
         <button class="dock-button work-mode" data-target="workMode" aria-label="Start Work Mode" title="Work Mode">
@@ -72,6 +76,18 @@
         <span class="monitor-divider" aria-hidden="true"></span>
         <span id="batteryStatus" class="battery-normal">BAT <strong id="batteryValue">--</strong></span>
         <span class="monitor-divider" aria-hidden="true"></span>
+        <span id="wifiStatus" class="wifi-status" tabindex="0" aria-label="WiFi status">
+          <span class="wifi-icon" aria-hidden="true"></span>
+          <strong id="wifiValue">Unknown</strong>
+          <span id="wifiTooltip" class="wifi-tooltip" role="status">
+            <span>SSID <strong id="wifiSsid">Unknown</strong></span>
+            <span>Signal <strong id="wifiSignal">Unknown</strong></span>
+            <span>State <strong id="wifiState">Unknown</strong></span>
+            <span>Interface <strong id="wifiInterface">Unknown</strong></span>
+            <span>Local IP <strong id="wifiIp">Unknown</strong></span>
+          </span>
+        </span>
+        <span class="monitor-divider" aria-hidden="true"></span>
         <time id="timeValue">--:--</time>
       </section>
 
@@ -90,6 +106,13 @@
     const batteryStatus = document.querySelector('#batteryStatus');
     const batteryValue = document.querySelector('#batteryValue');
     const timeValue = document.querySelector('#timeValue');
+    const wifiStatus = document.querySelector('#wifiStatus');
+    const wifiValue = document.querySelector('#wifiValue');
+    const wifiSsid = document.querySelector('#wifiSsid');
+    const wifiSignal = document.querySelector('#wifiSignal');
+    const wifiState = document.querySelector('#wifiState');
+    const wifiInterface = document.querySelector('#wifiInterface');
+    const wifiIp = document.querySelector('#wifiIp');
     const mediaWidget = document.querySelector('.media-widget');
     const mediaTitle = document.querySelector('#mediaTitle');
     const mediaArtist = document.querySelector('#mediaArtist');
@@ -97,6 +120,7 @@
     const playPauseButton = document.querySelector('.play-pause');
     const windowSwitcher = document.querySelector('#windowSwitcher');
     const switcherApps = new Set(['chrome', 'vscode', 'opera']);
+    const trackedApps = new Set(['chrome', 'vscode', 'laragon', 'opera']);
     const switcherCache = new Map();
     const switcherHoverDelay = 100;
     const switcherCacheMaxAge = 10000;
@@ -112,6 +136,17 @@
     let contentFadeTimer = null;
     let pointerInsideDock = false;
     let pointerInsideSwitcher = false;
+    let dockEdge = 'bottom';
+    let dockOrientation = 'horizontal';
+
+    function applyDockPlacement(placement) {
+      dockEdge = placement.edge || 'bottom';
+      dockOrientation = placement.orientation || (dockEdge === 'left' || dockEdge === 'right' ? 'vertical' : 'horizontal');
+
+      dockShell.classList.remove('edge-bottom', 'edge-top', 'edge-left', 'edge-right', 'dock-horizontal', 'dock-vertical');
+      dockShell.classList.add(`edge-${dockEdge}`, `dock-${dockOrientation}`);
+      resetMagnification();
+    }
 
     async function setDockMode(mode) {
       if (dockMode === mode) {
@@ -173,14 +208,28 @@
       }
 
       setDockMode('expanded');
+      refreshAppStatus();
     }
 
     function setButtonMagnification(button, scale) {
       const lift = Math.round((scale - 1) * 22);
       const shadowStrength = Math.min((scale - 1) / 0.65, 1);
+      let liftX = 0;
+      let liftY = -lift;
+
+      if (dockEdge === 'top') {
+        liftY = lift;
+      } else if (dockEdge === 'left') {
+        liftX = lift;
+        liftY = 0;
+      } else if (dockEdge === 'right') {
+        liftX = -lift;
+        liftY = 0;
+      }
 
       button.style.setProperty('--dock-scale', scale.toFixed(3));
-      button.style.setProperty('--dock-lift', `${lift}px`);
+      button.style.setProperty('--dock-lift-x', `${liftX}px`);
+      button.style.setProperty('--dock-lift-y', `${liftY}px`);
       button.style.setProperty('--dock-shadow-opacity', shadowStrength.toFixed(3));
     }
 
@@ -193,8 +242,10 @@
 
       buttons.forEach((button) => {
         const rect = button.getBoundingClientRect();
-        const iconCenterX = rect.left + rect.width / 2;
-        const distance = Math.abs(pointerX - iconCenterX);
+        const iconCenter = dockOrientation === 'vertical'
+          ? rect.top + rect.height / 2
+          : rect.left + rect.width / 2;
+        const distance = Math.abs(pointerX - iconCenter);
         const scale = Math.max(1, 1.65 - distance / 115);
 
         setButtonMagnification(button, scale);
@@ -206,7 +257,7 @@
         return;
       }
 
-      pointerX = event.clientX;
+      pointerX = dockOrientation === 'vertical' ? event.clientY : event.clientX;
 
       if (magnifyFrame) {
         return;
@@ -259,17 +310,34 @@
     function positionWindowSwitcher(button) {
       const dockRect = dock.getBoundingClientRect();
       const buttonRect = button.getBoundingClientRect();
-      const switcherWidth = 260;
-      const left = Math.max(
-        10,
-        Math.min(
-          buttonRect.left - dockRect.left + buttonRect.width / 2 - switcherWidth / 2,
-          dockRect.width - switcherWidth - 10
-        )
-      );
+      const switcherWidth = dockOrientation === 'vertical' ? 210 : 260;
+      const switcherHeight = 136;
+      let left;
+      let top;
+
+      windowSwitcher.style.width = `${switcherWidth}px`;
+      windowSwitcher.style.bottom = 'auto';
+      windowSwitcher.style.top = 'auto';
+
+      if (dockEdge === 'top') {
+        left = Math.max(10, Math.min(buttonRect.left - dockRect.left + buttonRect.width / 2 - switcherWidth / 2, dockRect.width - switcherWidth - 10));
+        top = dockRect.height + 12;
+      } else if (dockEdge === 'left') {
+        left = dockRect.width + 12;
+        top = Math.max(10, Math.min(buttonRect.top - dockRect.top + buttonRect.height / 2 - switcherHeight / 2, dockRect.height - switcherHeight - 10));
+      } else if (dockEdge === 'right') {
+        left = -switcherWidth - 12;
+        top = Math.max(10, Math.min(buttonRect.top - dockRect.top + buttonRect.height / 2 - switcherHeight / 2, dockRect.height - switcherHeight - 10));
+      } else {
+        left = Math.max(10, Math.min(buttonRect.left - dockRect.left + buttonRect.width / 2 - switcherWidth / 2, dockRect.width - switcherWidth - 10));
+        windowSwitcher.style.bottom = `${dockRect.height + 12}px`;
+      }
 
       windowSwitcher.style.left = `${left}px`;
-      windowSwitcher.style.bottom = `${dockRect.height + 12}px`;
+
+      if (dockEdge !== 'bottom') {
+        windowSwitcher.style.top = `${top}px`;
+      }
     }
 
     function dedupeWindows(windows) {
@@ -417,6 +485,11 @@
         try {
           await window.dockApi.launch(target);
 
+          if (trackedApps.has(target)) {
+            setTimeout(refreshAppStatus, 800);
+            setTimeout(refreshAppStatus, 3000);
+          }
+
           if (switcherApps.has(target)) {
             window.dockApi.getAppWindows(target)
               .then((windows) => setCachedWindows(target, windows))
@@ -537,6 +610,72 @@
       updateBattery();
     }
 
+    function updateAppStatusClasses(status) {
+      const activeApp = status && status.active;
+
+      buttons.forEach((button) => {
+        const target = button.dataset.target;
+
+        if (!trackedApps.has(target)) {
+          return;
+        }
+
+        const isRunning = Boolean(status && status.running && status.running[target]);
+        const isActive = activeApp === target;
+
+        button.classList.toggle('is-running', isRunning);
+        button.classList.toggle('is-active', isActive);
+        button.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      });
+    }
+
+    async function refreshAppStatus() {
+      try {
+        updateAppStatusClasses(await window.dockApi.getAppStatus());
+      } catch (error) {
+        console.error('Could not load app status:', error);
+      }
+    }
+
+    function formatWifiCompact(status) {
+      if (!status || !status.available) {
+        return 'Unknown';
+      }
+
+      if (!status.connected) {
+        return 'Off';
+      }
+
+      return Number.isFinite(status.signal) ? `${status.signal}%` : 'On';
+    }
+
+    function updateWifiWidget(status) {
+      const signalText = Number.isFinite(status?.signal) ? `${status.signal}%` : 'Unknown';
+      const stateText = status?.state || 'Unknown';
+      const connected = Boolean(status && status.connected);
+
+      wifiValue.textContent = formatWifiCompact(status);
+      wifiStatus.classList.toggle('is-connected', connected);
+      wifiStatus.classList.toggle('is-disconnected', Boolean(status && status.available && !connected));
+      wifiStatus.classList.toggle('is-unknown', !status || !status.available);
+      wifiStatus.title = connected && status.ssid ? `WiFi ${status.ssid} ${signalText}` : `WiFi ${stateText}`;
+
+      wifiSsid.textContent = status?.ssid || 'Unknown';
+      wifiSignal.textContent = signalText;
+      wifiState.textContent = stateText;
+      wifiInterface.textContent = status?.interfaceName || 'Unknown';
+      wifiIp.textContent = status?.localIp || 'Unknown';
+    }
+
+    async function refreshWifiStatus() {
+      try {
+        updateWifiWidget(await window.dockApi.getWifiStatus());
+      } catch (error) {
+        updateWifiWidget(null);
+        console.error('Could not load WiFi status:', error);
+      }
+    }
+
     function updateMediaWidget(state) {
       const hasMedia = Boolean(state && state.available);
 
@@ -557,6 +696,13 @@
       console.error('Could not load dock icons:', error);
     });
 
+    window.dockApi.onPlacementUpdated(applyDockPlacement);
+    window.dockApi.getPlacement()
+      .then(applyDockPlacement)
+      .catch((error) => {
+        console.error('Could not load dock placement:', error);
+      });
+
     window.dockApi.onMediaUpdated(updateMediaWidget);
     window.dockApi.getMediaState()
       .then(updateMediaWidget)
@@ -566,7 +712,11 @@
 
     setupBatteryMonitor();
     updateSystemStats();
+    refreshAppStatus();
+    refreshWifiStatus();
     setInterval(updateSystemStats, 1000);
+    setInterval(refreshAppStatus, 5000);
+    setInterval(refreshWifiStatus, 20000);
   </script>
 </body>
 </html>
