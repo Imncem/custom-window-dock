@@ -89,18 +89,16 @@ It can show media from apps that publish metadata to Windows Global Media Contro
 
 If Windows does not report an active media session, the widget shows `No media playing` and disables the controls. The media monitor runs in a Worker thread so the dock UI stays responsive.
 
-## Auto Shrink Dock
+## Always Visible Dock
 
-The dock starts as a small pill at the bottom center of the screen. Hover over the pill to expand the full dock. When the cursor leaves the dock, it waits briefly and shrinks back into the pill.
-
-Collapsed mode also has a small drag handle beside the pill. Drag the handle to move the dock without expanding it. When movement stops, the dock snaps to the nearest screen edge and saves that edge placement for the next launch.
+The dock starts fully visible at the saved screen edge. Use the drag handle inside the dock to move it; when movement stops, the dock snaps to the nearest screen edge and saves that edge placement for the next launch.
 
 The dock adapts to the snapped edge:
 
-- Top or bottom: horizontal pill and horizontal expanded dock
-- Left or right: vertical pill and vertical expanded dock
+- Top or bottom: horizontal dock
+- Left or right: vertical dock
 
-The shrink/expand behavior only changes the custom Electron dock window. It does not change the real Windows taskbar.
+This behavior only changes the custom Electron dock window. It does not change the real Windows taskbar.
 
 ## Work Mode
 

@@ -10,10 +10,29 @@ function createEmptyState(errorMessage = '') {
     title: 'No media playing',
     artist: '',
     sourceAppId: '',
+    thumbnailDataUrl: '',
     isPlaying: false,
     playbackStatus: 0,
     error: errorMessage
   };
+}
+
+function getThumbnailDataUrl(thumbnail) {
+  if (!thumbnail || !Buffer.isBuffer(thumbnail) || thumbnail.length === 0) {
+    return '';
+  }
+
+  let mimeType = 'image/bmp';
+
+  if (thumbnail[0] === 0x89 && thumbnail[1] === 0x50 && thumbnail[2] === 0x4e && thumbnail[3] === 0x47) {
+    mimeType = 'image/png';
+  } else if (thumbnail[0] === 0xff && thumbnail[1] === 0xd8) {
+    mimeType = 'image/jpeg';
+  } else if (thumbnail[0] === 0x47 && thumbnail[1] === 0x49 && thumbnail[2] === 0x46) {
+    mimeType = 'image/gif';
+  }
+
+  return `data:${mimeType};base64,${thumbnail.toString('base64')}`;
 }
 
 function normalizeMediaSession(session) {
@@ -26,6 +45,7 @@ function normalizeMediaSession(session) {
     title: session.media.title || 'Unknown title',
     artist: session.media.artist || '',
     sourceAppId: session.sourceAppId || '',
+    thumbnailDataUrl: getThumbnailDataUrl(session.media.thumbnail),
     isPlaying: session.playback?.playbackStatus === PlaybackStatus.PLAYING,
     playbackStatus: session.playback?.playbackStatus ?? 0,
     error: ''

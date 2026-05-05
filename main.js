@@ -2,8 +2,29 @@ const { app, BrowserWindow, ipcMain, shell, dialog, screen } = require('electron
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { exec, execFile } = require('child_process');
+const { exec } = require('child_process');
 const { Worker } = require('worker_threads');
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+function logStartup(message) {
+  console.log(`[${new Date().toISOString()}] ${message}`);
+}
+
+function execAsync(command, options = {}) {
+  return new Promise((resolve) => {
+    exec(command, { windowsHide: true, ...options }, (error, stdout, stderr) => {
+      resolve({ error, stdout, stderr });
+    });
+  });
+}
+
+function execPowerShell(command) {
+  const encodedCommand = Buffer.from(command, 'utf16le').toString('base64');
+  return execAsync(`powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand ${encodedCommand}`, {
+    maxBuffer: 1024 * 1024
+  });
+}
 
 // ---------------------------------------------------------------------------
 // EDIT THIS VALUE:
@@ -11,12 +32,14 @@ const { Worker } = require('worker_threads');
 // Example: const WINDOWS_USERNAME = 'Alex';
 // ---------------------------------------------------------------------------
 const WINDOWS_USERNAME = 'YOUR_WINDOWS_USERNAME';
+const explorerIconFallbackPath = 'C:\\Windows\\explorer.exe';
 
 // App and folder paths used by the dock buttons.
 // Change these paths if your programs are installed somewhere else.
 const launcherPaths = {
   chrome: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   vscode: 'C:\\Users\\U S E R\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Visual Studio Code\\Visual Studio Code.lnk',
+  files: 'Home',
   laragon: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Laragon\\Laragon.lnk',
   opera: 'C:\\Users\\U S E R\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Opera GX Browser.lnk'
 };
@@ -24,6 +47,7 @@ const launcherPaths = {
 const taskbarApps = {
   chrome: ['chrome', 'chrome.exe'],
   vscode: ['code', 'code.exe'],
+  files: ['explorer', 'explorer.exe'],
   laragon: ['laragon', 'laragon.exe'],
   opera: ['opera', 'opera.exe']
 };
@@ -31,6 +55,7 @@ const taskbarApps = {
 const dockAppProcessNames = {
   chrome: ['chrome'],
   vscode: ['code'],
+  files: ['explorer'],
   laragon: ['laragon'],
   opera: ['opera']
 };
@@ -40,29 +65,30 @@ const dockAppProcessNames = {
 const customIconPaths = {
   chrome: path.join(__dirname, 'assets', 'icons', 'chrome.png'),
   vscode: path.join(__dirname, 'assets', 'icons', 'vscode.png'),
+  files: [
+    path.join(__dirname, 'assets', 'icons', 'folder.png'),
+    path.join(__dirname, 'assets', 'icons', 'explorer.png')
+  ],
   laragon: path.join(__dirname, 'assets', 'icons', 'laragon.png'),
   opera: path.join(__dirname, 'assets', 'icons', 'opera.png')
 };
 
 const dockWindowSizes = {
-  horizontal: {
-    collapsed: { width: 150, height: 50 },
-    expanded: { width: 1040, height: 230 }
-  },
-  vertical: {
-    collapsed: { width: 50, height: 150 },
-    // The visible vertical dock is narrow; extra transparent width gives room
-    // for the hover window switcher beside the rail.
-    expanded: { width: 360, height: 720 }
-  }
+  horizontal: { width: 1200, height: 230 },
+  // The visible vertical dock is narrow; extra transparent width gives room
+  // for the hover window switcher beside the rail.
+  vertical: { width: 330, height: 760 }
 };
 
 let dockWindow;
-let currentDockMode = 'collapsed';
 let currentDockPlacement = { edge: 'bottom', anchor: null, displayId: null };
 let isChangingDockBounds = false;
 let saveDockBoundsTimer = null;
 let snapDockTimer = null;
+let displayChangeTimer = null;
+let isMousePassthroughEnabled = false;
+let mousePassthroughTimer = null;
+let forceMouseEventsUntil = 0;
 let previousCpuTimes = getCpuTimes();
 let mediaWorker = null;
 let currentMediaState = {
@@ -77,6 +103,7 @@ let currentMediaState = {
 const lastFocusedWindowIndex = {
   chrome: -1,
   vscode: -1,
+  files: -1,
   opera: -1
 };
 
@@ -133,7 +160,7 @@ function getAppNameForProcess(processName) {
   ))?.[0] || null;
 }
 
-function getDockAppStatus() {
+async function getDockAppStatus() {
   const quotedProcessNames = Object.values(dockAppProcessNames)
     .flat()
     .map(normalizeProcessName)
@@ -145,6 +172,7 @@ function getDockAppStatus() {
     Add-Type -TypeDefinition @"
       using System;
       using System.Runtime.InteropServices;
+      using System.Text;
 
       public static class ForegroundWindowTools {
         [DllImport("user32.dll")]
@@ -152,6 +180,15 @@ function getDockAppStatus() {
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetWindowTextLength(IntPtr hWnd);
       }
 "@
 
@@ -161,6 +198,8 @@ function getDockAppStatus() {
     } | Select-Object -ExpandProperty ProcessName -Unique;
 
     $foregroundProcessName = $null;
+    $foregroundClassName = $null;
+    $foregroundTitle = $null;
     $foregroundHandle = [ForegroundWindowTools]::GetForegroundWindow();
     if ($foregroundHandle -ne [IntPtr]::Zero) {
       [uint32]$foregroundProcessId = 0;
@@ -170,46 +209,69 @@ function getDockAppStatus() {
           $foregroundProcessName = (Get-Process -Id $foregroundProcessId -ErrorAction Stop).ProcessName;
         } catch {}
       }
+
+      $classNameBuilder = New-Object System.Text.StringBuilder 256;
+      [ForegroundWindowTools]::GetClassName($foregroundHandle, $classNameBuilder, $classNameBuilder.Capacity) | Out-Null;
+      $foregroundClassName = $classNameBuilder.ToString();
+
+      $titleLength = [ForegroundWindowTools]::GetWindowTextLength($foregroundHandle);
+      $titleBuilder = New-Object System.Text.StringBuilder ([Math]::Max($titleLength + 1, 1));
+      [ForegroundWindowTools]::GetWindowText($foregroundHandle, $titleBuilder, $titleBuilder.Capacity) | Out-Null;
+      $foregroundTitle = $titleBuilder.ToString();
     }
 
     [PSCustomObject]@{
       runningProcessNames = @($running);
       activeProcessName = $foregroundProcessName;
+      activeClassName = $foregroundClassName;
+      activeTitle = $foregroundTitle;
     } | ConvertTo-Json -Compress
   `;
 
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', command], (error, stdout) => {
-      const fallback = {
-        running: Object.fromEntries(Object.keys(dockAppProcessNames).map((appName) => [appName, false])),
-        active: null
-      };
+  const fallback = {
+    running: Object.fromEntries(Object.keys(dockAppProcessNames).map((appName) => [appName, false])),
+    active: null
+  };
 
-      if (error || !stdout.trim()) {
-        resolve(fallback);
-        return;
-      }
+  try {
+    const { error, stdout } = await execPowerShell(command);
 
-      try {
-        const parsed = JSON.parse(stdout);
-        const runningProcessNames = Array.isArray(parsed.runningProcessNames)
-          ? parsed.runningProcessNames
-          : [parsed.runningProcessNames].filter(Boolean);
-        const runningNames = new Set(runningProcessNames.map(normalizeProcessName));
-        const active = getAppNameForProcess(parsed.activeProcessName);
+    if (error || !stdout.trim()) {
+      return fallback;
+    }
 
-        resolve({
-          running: Object.fromEntries(Object.entries(dockAppProcessNames).map(([appName, processNames]) => [
-            appName,
-            processNames.some((name) => runningNames.has(normalizeProcessName(name)))
-          ])),
-          active
-        });
-      } catch (_error) {
-        resolve(fallback);
-      }
-    });
-  });
+    const parsed = JSON.parse(stdout);
+    const runningProcessNames = Array.isArray(parsed.runningProcessNames)
+      ? parsed.runningProcessNames
+      : [parsed.runningProcessNames].filter(Boolean);
+    const runningNames = new Set(runningProcessNames.map(normalizeProcessName));
+    let active = getAppNameForProcess(parsed.activeProcessName);
+
+    const running = Object.fromEntries(Object.entries(dockAppProcessNames).map(([appName, processNames]) => [
+        appName,
+        processNames.some((name) => runningNames.has(normalizeProcessName(name)))
+      ]));
+
+    running.files = (await getSwitcherWindows('files')).length > 0;
+
+    if (
+      active === 'files' &&
+      (
+        !running.files ||
+        !['CabinetWClass', 'ExploreWClass'].includes(parsed.activeClassName) ||
+        !String(parsed.activeTitle || '').trim()
+      )
+    ) {
+      active = null;
+    }
+
+    return {
+      running,
+      active
+    };
+  } catch (_error) {
+    return fallback;
+  }
 }
 
 function parseNetshWlanInterfaces(output) {
@@ -281,32 +343,32 @@ function parseIpConfigLocalIp(output, interfaceName) {
   return '';
 }
 
-function getWifiStatus() {
-  return new Promise((resolve) => {
-    execFile('netsh.exe', ['wlan', 'show', 'interfaces'], { windowsHide: true }, (netshError, netshStdout) => {
-      const status = netshError
-        ? {
-            state: 'unknown',
-            connected: false,
-            ssid: '',
-            signal: null,
-            interfaceName: '',
-            localIp: '',
-            available: false
-          }
-        : parseNetshWlanInterfaces(netshStdout);
+async function getWifiStatus() {
+  const fallback = {
+    state: 'unknown',
+    connected: false,
+    ssid: '',
+    signal: null,
+    interfaceName: '',
+    localIp: '',
+    available: false
+  };
 
-      execFile('ipconfig.exe', [], { windowsHide: true }, (_ipError, ipStdout) => {
-        status.localIp = parseIpConfigLocalIp(ipStdout || '', status.interfaceName);
-        resolve(status);
-      });
-    });
-  });
+  try {
+    const { error: netshError, stdout: netshStdout } = await execAsync('netsh.exe wlan show interfaces');
+    const status = netshError ? { ...fallback } : parseNetshWlanInterfaces(netshStdout || '');
+    const { stdout: ipStdout } = await execAsync('ipconfig.exe');
+
+    status.localIp = parseIpConfigLocalIp(ipStdout || '', status.interfaceName);
+    return status;
+  } catch (_error) {
+    return fallback;
+  }
 }
 
 function createDockWindow() {
   currentDockPlacement = getInitialDockPlacement();
-  const { width, height, x, y } = getBoundsForPlacement('collapsed', currentDockPlacement);
+  const { width, height, x, y } = getBoundsForPlacement(currentDockPlacement);
 
   dockWindow = new BrowserWindow({
     width,
@@ -327,41 +389,45 @@ function createDockWindow() {
       contextIsolation: true
     }
   });
+  logStartup('window created');
 
   // Keep this dock above normal windows without replacing the real taskbar.
   dockWindow.setAlwaysOnTop(true, 'screen-saver');
   dockWindow.loadFile('index.html');
+  startDockMousePassthroughMonitor();
 
   dockWindow.once('ready-to-show', () => {
     dockWindow.show();
+    logStartup('window shown');
     sendPlacementToRenderer();
+    scheduleDelayedMainStartupTasks();
   });
 
-  // The drag handle moves the frameless window. When movement stops, treat it
-  // as drag release, snap to the nearest edge, and persist that edge placement.
+  // Always-visible dock behavior: dragging the safe handle moves the full dock,
+  // and drag end snaps it back to the nearest screen edge while preserving orientation.
   dockWindow.on('move', () => {
-    if (currentDockMode === 'collapsed' && !isChangingDockBounds) {
+    if (!isChangingDockBounds) {
       scheduleSnapAfterDrag();
     }
   });
 }
 
-function getBottomCenterBounds(width, height) {
-  // Keep the Electron window centered horizontally and pinned near the bottom.
-  const { workArea } = screen.getPrimaryDisplay();
-
-  return {
-    x: Math.round(workArea.x + (workArea.width - width) / 2),
-    y: Math.round(workArea.y + workArea.height - height - 12)
-  };
+function scheduleDelayedMainStartupTasks() {
+  setTimeout(() => {
+    try {
+      startMediaMonitor();
+    } catch (error) {
+      console.error(`[${new Date().toISOString()}] media startup failed:`, error);
+    }
+  }, 1000);
 }
 
 function getEdgeOrientation(edge) {
   return edge === 'left' || edge === 'right' ? 'vertical' : 'horizontal';
 }
 
-function getSizeForMode(mode, edge = currentDockPlacement.edge) {
-  return dockWindowSizes[getEdgeOrientation(edge)][mode];
+function getSizeForEdge(edge = currentDockPlacement.edge) {
+  return dockWindowSizes[getEdgeOrientation(edge)];
 }
 
 function getDockConfigPath() {
@@ -390,10 +456,37 @@ function isValidPlacement(placement) {
     Number.isFinite(placement.anchor);
 }
 
+function isValidBounds(bounds) {
+  return bounds &&
+    Number.isFinite(bounds.x) &&
+    Number.isFinite(bounds.y) &&
+    Number.isFinite(bounds.width) &&
+    Number.isFinite(bounds.height);
+}
+
+function isValidEdge(edge) {
+  return ['bottom', 'top', 'left', 'right'].includes(edge);
+}
+
 function getDisplayForPlacement(placement) {
   const savedDisplay = screen.getAllDisplays().find((display) => display.id === placement.displayId);
 
   return savedDisplay || screen.getPrimaryDisplay();
+}
+
+function isDisplayAvailable(displayId) {
+  return screen.getAllDisplays().some((display) => display.id === displayId);
+}
+
+function isBoundsInsideWorkArea(bounds, workArea) {
+  return bounds.x >= workArea.x &&
+    bounds.y >= workArea.y &&
+    bounds.x + bounds.width <= workArea.x + workArea.width &&
+    bounds.y + bounds.height <= workArea.y + workArea.height;
+}
+
+function areBoundsInsideAnyDisplay(bounds) {
+  return screen.getAllDisplays().some((display) => isBoundsInsideWorkArea(bounds, display.workArea));
 }
 
 function constrainBoundsToDisplay(bounds, display = null) {
@@ -404,8 +497,8 @@ function constrainBoundsToDisplay(bounds, display = null) {
   const { workArea } = display || screen.getDisplayNearestPoint(centerPoint);
 
   return {
-    x: Math.min(Math.max(bounds.x, workArea.x), workArea.x + workArea.width - bounds.width),
-    y: Math.min(Math.max(bounds.y, workArea.y), workArea.y + workArea.height - bounds.height),
+    x: Math.min(Math.max(bounds.x, workArea.x), Math.max(workArea.x, workArea.x + workArea.width - bounds.width)),
+    y: Math.min(Math.max(bounds.y, workArea.y), Math.max(workArea.y, workArea.y + workArea.height - bounds.height)),
     width: bounds.width,
     height: bounds.height
   };
@@ -421,18 +514,59 @@ function getDefaultDockPlacement() {
   };
 }
 
+function getSafeDockPlacement(edge = 'bottom', display = screen.getPrimaryDisplay()) {
+  const safeEdge = isValidEdge(edge) ? edge : 'bottom';
+  const { workArea, id } = display;
+
+  return {
+    edge: safeEdge,
+    anchor: safeEdge === 'left' || safeEdge === 'right'
+      ? Math.round(workArea.y + workArea.height / 2)
+      : Math.round(workArea.x + workArea.width / 2),
+    displayId: id
+  };
+}
+
 function getInitialDockPlacement() {
-  const savedPlacement = readDockConfig().placement;
+  const dockConfig = readDockConfig();
+  const savedPlacement = dockConfig.placement;
 
   if (isValidPlacement(savedPlacement)) {
-    return {
+    const display = isDisplayAvailable(savedPlacement.displayId)
+      ? getDisplayForPlacement(savedPlacement)
+      : screen.getPrimaryDisplay();
+    const placement = {
       edge: savedPlacement.edge,
       anchor: Math.round(savedPlacement.anchor),
-      displayId: savedPlacement.displayId || null
+      displayId: display.id
     };
+    const bounds = getBoundsForPlacement(placement);
+
+    if (areBoundsInsideAnyDisplay(bounds)) {
+      const correctedPlacement = {
+        ...placement,
+        anchor: clampAnchorForEdge(placement.edge, placement.anchor, display, getSizeForEdge(placement.edge))
+      };
+
+      currentDockPlacement = correctedPlacement;
+      saveDockPlacement();
+      return correctedPlacement;
+    }
   }
 
-  return getDefaultDockPlacement();
+  if (isValidBounds(dockConfig.bounds) && areBoundsInsideAnyDisplay(dockConfig.bounds)) {
+    const migratedPlacement = getPlacementFromBounds(dockConfig.bounds);
+
+    currentDockPlacement = migratedPlacement;
+    saveDockPlacement();
+    return migratedPlacement;
+  }
+
+  const fallbackPlacement = getDefaultDockPlacement();
+
+  currentDockPlacement = fallbackPlacement;
+  saveDockPlacement();
+  return fallbackPlacement;
 }
 
 function clampAnchorForEdge(edge, anchor, display, size) {
@@ -451,9 +585,9 @@ function clampAnchorForEdge(edge, anchor, display, size) {
   );
 }
 
-function getBoundsForPlacement(mode, placement) {
+function getBoundsForPlacement(placement) {
   const edge = placement.edge;
-  const size = getSizeForMode(mode, edge);
+  const size = getSizeForEdge(edge);
   const display = getDisplayForPlacement(placement);
   const { workArea } = display;
   const edgeGap = 12;
@@ -484,6 +618,68 @@ function getBoundsForPlacement(mode, placement) {
   return constrainBoundsToDisplay({ x, y, ...size }, display);
 }
 
+function normalizeDockPlacementForDisplays() {
+  const edge = isValidEdge(currentDockPlacement.edge) ? currentDockPlacement.edge : 'bottom';
+  const hasSavedDisplay = isDisplayAvailable(currentDockPlacement.displayId);
+  const display = hasSavedDisplay ? getDisplayForPlacement(currentDockPlacement) : screen.getPrimaryDisplay();
+  const safePlacement = getSafeDockPlacement(edge, display);
+  const size = getSizeForEdge(edge);
+  const anchor = hasSavedDisplay && Number.isFinite(currentDockPlacement.anchor)
+    ? clampAnchorForEdge(edge, currentDockPlacement.anchor, display, size)
+    : safePlacement.anchor;
+  const placement = {
+    edge,
+    anchor,
+    displayId: display.id
+  };
+  const bounds = getBoundsForPlacement(placement);
+
+  if (areBoundsInsideAnyDisplay(bounds)) {
+    return placement;
+  }
+
+  return getSafeDockPlacement(edge, screen.getPrimaryDisplay());
+}
+
+function ensureDockWindowOnVisibleDisplay({ focus = false } = {}) {
+  if (!dockWindow || dockWindow.isDestroyed()) {
+    return;
+  }
+
+  currentDockPlacement = normalizeDockPlacementForDisplays();
+  const nextBounds = getBoundsForPlacement(currentDockPlacement);
+
+  isChangingDockBounds = true;
+  dockWindow.setBounds(nextBounds, true);
+  dockWindow.setAlwaysOnTop(true, 'screen-saver');
+
+  if (focus) {
+    if (dockWindow.isMinimized()) {
+      dockWindow.restore();
+    }
+
+    dockWindow.show();
+    dockWindow.focus();
+  }
+
+  sendPlacementToRenderer();
+  saveDockPlacement();
+
+  setTimeout(() => {
+    isChangingDockBounds = false;
+  }, 100);
+}
+
+function scheduleDisplayRecovery() {
+  if (displayChangeTimer) {
+    clearTimeout(displayChangeTimer);
+  }
+
+  displayChangeTimer = setTimeout(() => {
+    ensureDockWindowOnVisibleDisplay();
+  }, 250);
+}
+
 function getPlacementFromBounds(bounds) {
   const centerPoint = {
     x: Math.round(bounds.x + bounds.width / 2),
@@ -511,6 +707,9 @@ function saveDockPlacement() {
   const config = readDockConfig();
 
   config.placement = currentDockPlacement;
+  if (dockWindow && !dockWindow.isDestroyed()) {
+    config.bounds = dockWindow.getBounds();
+  }
 
   writeDockConfig(config);
 }
@@ -534,30 +733,112 @@ function sendPlacementToRenderer() {
   });
 }
 
+function setDockMousePassthrough(shouldPassthrough) {
+  if (!dockWindow || dockWindow.isDestroyed() || isMousePassthroughEnabled === shouldPassthrough) {
+    return;
+  }
+
+  isMousePassthroughEnabled = shouldPassthrough;
+  // The BrowserWindow is intentionally larger than the visible dock so hover
+  // effects and switchers are not clipped. Transparent pixels should not block
+  // desktop clicks, so the renderer toggles pass-through from pointer hit tests.
+  dockWindow.setIgnoreMouseEvents(shouldPassthrough, { forward: true });
+}
+
+function getVisibleDockBounds() {
+  if (!dockWindow || dockWindow.isDestroyed()) {
+    return null;
+  }
+
+  const bounds = dockWindow.getBounds();
+  const edge = currentDockPlacement.edge;
+  const margin = 10;
+
+  if (getEdgeOrientation(edge) === 'vertical') {
+    const dockWidth = 82;
+    const dockHeight = 720;
+    const dockX = edge === 'right'
+      ? bounds.x + bounds.width - dockWidth
+      : bounds.x;
+    const dockY = bounds.y + Math.round((bounds.height - dockHeight) / 2);
+
+    return {
+      x: dockX - margin,
+      y: dockY - margin,
+      width: dockWidth + margin * 2,
+      height: dockHeight + margin * 2
+    };
+  }
+
+  const dockWidth = 1180;
+  const dockHeight = 64;
+  const dockX = bounds.x + Math.round((bounds.width - dockWidth) / 2);
+  const dockY = edge === 'top'
+    ? bounds.y
+    : bounds.y + bounds.height - dockHeight - 8;
+
+  return {
+    x: dockX - margin,
+    y: dockY - margin,
+    width: dockWidth + margin * 2,
+    height: dockHeight + margin * 2
+  };
+}
+
+function isPointInsideBounds(point, bounds) {
+  return bounds &&
+    point.x >= bounds.x &&
+    point.x <= bounds.x + bounds.width &&
+    point.y >= bounds.y &&
+    point.y <= bounds.y + bounds.height;
+}
+
+function updateDockMousePassthroughFromCursor() {
+  if (!dockWindow || dockWindow.isDestroyed()) {
+    return;
+  }
+
+  if (Date.now() < forceMouseEventsUntil) {
+    setDockMousePassthrough(false);
+    return;
+  }
+
+  setDockMousePassthrough(!isPointInsideBounds(screen.getCursorScreenPoint(), getVisibleDockBounds()));
+}
+
+function startDockMousePassthroughMonitor() {
+  if (mousePassthroughTimer) {
+    clearInterval(mousePassthroughTimer);
+  }
+
+  setDockMousePassthrough(false);
+  mousePassthroughTimer = setInterval(updateDockMousePassthroughFromCursor, 60);
+}
+
 function scheduleSnapAfterDrag() {
   if (snapDockTimer) {
     clearTimeout(snapDockTimer);
   }
 
   snapDockTimer = setTimeout(() => {
-    if (!dockWindow || currentDockMode !== 'collapsed') {
+    if (!dockWindow) {
       return;
     }
 
     currentDockPlacement = getPlacementFromBounds(dockWindow.getBounds());
-    setDockMode('collapsed');
+    snapDockToCurrentPlacement();
     scheduleSaveDockPlacement();
     sendPlacementToRenderer();
-  }, 220);
+  }, 500);
 }
 
-function setDockMode(mode) {
-  if (!dockWindow || !['collapsed', 'expanded'].includes(mode)) {
+function snapDockToCurrentPlacement() {
+  if (!dockWindow) {
     return;
   }
 
-  currentDockMode = mode;
-  const nextBounds = getBoundsForPlacement(mode, currentDockPlacement);
+  currentDockPlacement = normalizeDockPlacementForDisplays();
+  const nextBounds = getBoundsForPlacement(currentDockPlacement);
 
   isChangingDockBounds = true;
   dockWindow.setBounds(nextBounds, true);
@@ -566,10 +847,7 @@ function setDockMode(mode) {
 
   setTimeout(() => {
     isChangingDockBounds = false;
-
-    if (currentDockMode === 'collapsed') {
-      saveDockPlacement();
-    }
+    saveDockPlacement();
   }, 100);
 }
 
@@ -582,6 +860,10 @@ function sendMediaStateToRenderer() {
 }
 
 function startMediaMonitor() {
+  if (mediaWorker) {
+    return;
+  }
+
   try {
     const workerPath = app.isPackaged
       ? path.join(process.resourcesPath, 'app.asar.unpacked', 'mediaWorker.js')
@@ -610,8 +892,10 @@ function startMediaMonitor() {
       };
       sendMediaStateToRenderer();
     });
+    logStartup('media loaded');
   } catch (error) {
     currentMediaState.error = error.message;
+    console.error(`[${new Date().toISOString()}] media startup failed:`, error);
   }
 }
 
@@ -632,18 +916,18 @@ function sendMediaKey(virtualKeyCode) {
     [MediaKeys]::Press(${virtualKeyCode});
   `;
 
-  execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', command], (error) => {
+  execPowerShell(command).then(({ error }) => {
     if (error) {
       showError(`Could not control media:\n\n${error.message}`);
     }
   });
 }
 
-function getTaskbarWindows(appName) {
+async function getTaskbarWindows(appName) {
   const processNames = taskbarApps[appName];
 
   if (!processNames) {
-    return Promise.resolve([]);
+    return [];
   }
 
   const quotedProcessNames = processNames
@@ -668,21 +952,18 @@ function getTaskbarWindows(appName) {
     $matchedWindows | ConvertTo-Json -Compress
   `;
 
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-Command', command], (error, stdout) => {
-      if (error || !stdout.trim()) {
-        resolve([]);
-        return;
-      }
+  try {
+    const { error, stdout } = await execPowerShell(command);
 
-      try {
-        const parsed = JSON.parse(stdout);
-        resolve(Array.isArray(parsed) ? parsed : [parsed]);
-      } catch (_error) {
-        resolve([]);
-      }
-    });
-  });
+    if (error || !stdout.trim()) {
+      return [];
+    }
+
+    const parsed = JSON.parse(stdout);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch (_error) {
+    return [];
+  }
 }
 
 function focusWindowByHandle(handle) {
@@ -702,23 +983,14 @@ function focusWindowByHandle(handle) {
     [WindowTools]::SetForegroundWindow($handle) | Out-Null;
   `;
 
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', command], (error) => {
-      if (error) {
-        resolve(false);
-        return;
-      }
-
-      resolve(true);
-    });
-  });
+  return execPowerShell(command).then(({ error }) => !error).catch(() => false);
 }
 
-function getSwitcherWindows(appName) {
+async function getSwitcherWindows(appName) {
   const processNames = taskbarApps[appName];
 
   if (!processNames) {
-    return Promise.resolve([]);
+    return [];
   }
 
   const quotedProcessNames = processNames
@@ -740,6 +1012,7 @@ function getSwitcherWindows(appName) {
         public bool isVisible;
         public bool isMinimized;
         public bool isToolWindow;
+        public string className;
         public int width;
         public int height;
       }
@@ -779,6 +1052,9 @@ function getSwitcherWindows(appName) {
         [DllImport("user32.dll", SetLastError = true)]
         public static extern int GetWindowLong(IntPtr hWnd, int index);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+
         public static List<SwitcherWindowInfo> GetWindows() {
           var windows = new List<SwitcherWindowInfo>();
 
@@ -801,6 +1077,8 @@ function getSwitcherWindows(appName) {
             GetWindowRect(hWnd, out rect);
 
             int exStyle = GetWindowLong(hWnd, -20);
+            var classNameBuilder = new StringBuilder(256);
+            GetClassName(hWnd, classNameBuilder, classNameBuilder.Capacity);
 
             windows.Add(new SwitcherWindowInfo {
               title = titleBuilder.ToString(),
@@ -809,6 +1087,7 @@ function getSwitcherWindows(appName) {
               isVisible = IsWindowVisible(hWnd),
               isMinimized = IsIconic(hWnd),
               isToolWindow = (exStyle & 0x80) != 0,
+              className = classNameBuilder.ToString(),
               width = rect.Right - rect.Left,
               height = rect.Bottom - rect.Top
             });
@@ -828,12 +1107,14 @@ function getSwitcherWindows(appName) {
       $_.isVisible -and
       -not $_.isToolWindow -and
       -not [string]::IsNullOrWhiteSpace($_.title) -and
+      ('${String(appName).replace(/'/g, "''")}' -ne 'files' -or @('CabinetWClass', 'ExploreWClass') -contains $_.className) -and
       ($_.isMinimized -or ($_.width -gt 0 -and $_.height -gt 0))
     } | Sort-Object title, handle | ForEach-Object {
       [PSCustomObject]@{
         title = $_.title
         processName = $_.processName
         handle = $_.handle
+        className = $_.className
         isMinimized = $_.isMinimized
       }
     };
@@ -841,27 +1122,31 @@ function getSwitcherWindows(appName) {
     $windows | ConvertTo-Json -Compress
   `;
 
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-Command', command], (error, stdout) => {
-      if (error || !stdout.trim()) {
-        resolve([]);
-        return;
-      }
+  try {
+    const { error, stdout } = await execPowerShell(command);
 
-      try {
-        const parsed = JSON.parse(stdout);
-        resolve(Array.isArray(parsed) ? parsed : [parsed]);
-      } catch (_error) {
-        resolve([]);
-      }
-    });
-  });
+    if (error || !stdout.trim()) {
+      return [];
+    }
+
+    const parsed = JSON.parse(stdout);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch (_error) {
+    return [];
+  }
 }
 
 async function focusOrLaunchApp(appName) {
-  const windows = await getTaskbarWindows(appName);
+  const windows = appName === 'files'
+    ? await getSwitcherWindows(appName)
+    : await getTaskbarWindows(appName);
 
   if (windows.length === 0) {
+    if (appName === 'files') {
+      await openExplorerHome();
+      return;
+    }
+
     runExecutable(launcherPaths[appName]);
     return;
   }
@@ -869,6 +1154,13 @@ async function focusOrLaunchApp(appName) {
   const nextIndex = (lastFocusedWindowIndex[appName] + 1) % windows.length;
   lastFocusedWindowIndex[appName] = nextIndex;
   await focusWindowByHandle(windows[nextIndex].handle);
+}
+
+async function openExplorerHome() {
+  exec('explorer.exe shell:Home', { windowsHide: true }, () => {
+    // Explorer can report a command failure after handing off to the shell.
+    // Do not fallback to plain explorer.exe, because that opens Documents.
+  });
 }
 
 function showError(message) {
@@ -930,8 +1222,11 @@ async function getIconForPath(filePath) {
   return icon.toDataURL();
 }
 
-function getCustomIcon(iconPath) {
-  if (!fs.existsSync(iconPath)) {
+function getCustomIcon(iconPathOrPaths) {
+  const iconPaths = Array.isArray(iconPathOrPaths) ? iconPathOrPaths : [iconPathOrPaths];
+  const iconPath = iconPaths.find((candidatePath) => candidatePath && fs.existsSync(candidatePath));
+
+  if (!iconPath) {
     return null;
   }
 
@@ -994,6 +1289,9 @@ ipcMain.handle('dock:launch', async (_event, target) => {
     case 'vscode':
       await focusOrLaunchApp('vscode');
       break;
+    case 'files':
+      await focusOrLaunchApp('files');
+      break;
     case 'laragon':
       runExecutable(launcherPaths.laragon);
       break;
@@ -1015,6 +1313,7 @@ ipcMain.handle('dock:launch', async (_event, target) => {
 ipcMain.handle('dock:get-icons', async () => ({
   chrome: await getDockIcon('chrome', launcherPaths.chrome),
   vscode: await getDockIcon('vscode', launcherPaths.vscode),
+  files: await getDockIcon('files', explorerIconFallbackPath),
   laragon: await getDockIcon('laragon', launcherPaths.laragon),
   opera: await getDockIcon('opera', launcherPaths.opera)
 }));
@@ -1029,8 +1328,12 @@ ipcMain.handle('dock:get-app-status', async () => getDockAppStatus());
 
 ipcMain.handle('dock:get-wifi-status', async () => getWifiStatus());
 
-ipcMain.handle('dock:set-mode', (_event, mode) => {
-  setDockMode(mode);
+ipcMain.on('dock:set-mouse-passthrough', (_event, shouldPassthrough) => {
+  if (!shouldPassthrough) {
+    forceMouseEventsUntil = Date.now() + 1200;
+  }
+
+  setDockMousePassthrough(Boolean(shouldPassthrough));
 });
 
 ipcMain.handle('dock:get-placement', () => ({
@@ -1070,30 +1373,53 @@ ipcMain.handle('dock:media-control', (_event, action) => {
   }
 });
 
-app.whenReady().then(() => {
-  startMediaMonitor();
-  createDockWindow();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    ensureDockWindowOnVisibleDisplay({ focus: true });
+  });
 
-  screen.on('display-metrics-changed', () => {
-    if (dockWindow) {
-      setDockMode(currentDockMode);
+  app.whenReady().then(() => {
+    logStartup('app ready');
+
+    try {
+      createDockWindow();
+    } catch (error) {
+      console.error(`[${new Date().toISOString()}] window startup failed:`, error);
+      throw error;
+    }
+
+    try {
+      screen.on('display-added', scheduleDisplayRecovery);
+      screen.on('display-removed', scheduleDisplayRecovery);
+      screen.on('display-metrics-changed', scheduleDisplayRecovery);
+    } catch (error) {
+      console.error(`[${new Date().toISOString()}] display recovery startup failed:`, error);
     }
   });
-});
 
-app.on('window-all-closed', () => {
-  // Quit normally on Windows when the dock window is closed.
-  app.quit();
-});
+  app.on('window-all-closed', () => {
+    // Quit normally on Windows when the dock window is closed.
+    app.quit();
+  });
 
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createDockWindow();
-  }
-});
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createDockWindow();
+      return;
+    }
 
-app.on('before-quit', () => {
-  if (mediaWorker) {
-    mediaWorker.terminate();
-  }
-});
+    ensureDockWindowOnVisibleDisplay({ focus: true });
+  });
+
+  app.on('before-quit', () => {
+    if (mousePassthroughTimer) {
+      clearInterval(mousePassthroughTimer);
+    }
+
+    if (mediaWorker) {
+      mediaWorker.terminate();
+    }
+  });
+}

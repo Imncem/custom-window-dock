@@ -7,8 +7,8 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="dock-shell collapsed edge-bottom dock-horizontal" aria-label="Custom launcher dock">
-    <div class="collapsed-controls" aria-label="Collapsed dock controls">
+  <main class="dock-shell edge-bottom dock-horizontal" aria-label="Custom launcher dock">
+    <div class="dock dock-content">
       <div class="dock-drag-handle" aria-label="Drag dock" title="Drag dock">
         <span aria-hidden="true"></span>
         <span aria-hidden="true"></span>
@@ -18,14 +18,6 @@
         <span aria-hidden="true"></span>
       </div>
 
-      <button class="dock-pill" type="button" aria-label="Expand dock" title="Open dock">
-        <span aria-hidden="true"></span>
-        <span aria-hidden="true"></span>
-        <span aria-hidden="true"></span>
-      </button>
-    </div>
-
-    <div class="dock dock-content">
       <section class="dock-apps app-icons" aria-label="Launcher buttons">
         <button class="dock-button" data-target="chrome" aria-label="Open Chrome" title="Chrome">
           <img class="dock-icon" data-icon="chrome" alt="">
@@ -36,6 +28,12 @@
           <img class="dock-icon" data-icon="vscode" alt="">
           <span class="running-indicator" aria-hidden="true"></span>
           <span class="sr-only">VS Code</span>
+        </button>
+        <button class="dock-button" data-target="files" aria-label="Open Files" title="Files">
+          <img class="dock-icon" data-icon="files" alt="">
+          <span class="folder-fallback-icon" aria-hidden="true"></span>
+          <span class="running-indicator" aria-hidden="true"></span>
+          <span class="sr-only">Files</span>
         </button>
         <button class="dock-button" data-target="laragon" aria-label="Open Laragon" title="Laragon">
           <img class="dock-icon" data-icon="laragon" alt="">
@@ -58,27 +56,39 @@
       </section>
 
       <section class="media-widget is-empty" aria-label="Media player">
-        <div class="media-text">
-          <span id="mediaTitle" class="media-title">No media playing</span>
-          <span id="mediaArtist" class="media-artist"></span>
+        <div class="media-art media-bg" aria-hidden="true">
+          <img id="mediaArtwork" class="media-artwork" alt="">
+          <span class="media-art-placeholder">&#9835;</span>
         </div>
-        <div class="media-controls">
-          <button class="media-control" data-media-action="previous" aria-label="Previous track" title="Previous" disabled>&lsaquo;</button>
-          <button class="media-control play-pause" data-media-action="playPause" aria-label="Play or pause" title="Play/Pause" disabled>&#9654;</button>
-          <button class="media-control" data-media-action="next" aria-label="Next track" title="Next" disabled>&gt;</button>
+        <div class="media-overlay" aria-hidden="true"></div>
+        <div class="media-content">
+          <div class="media-text">
+            <span id="mediaTitle" class="media-title" title="No media playing">No media playing</span>
+            <span id="mediaArtist" class="media-artist" title=""></span>
+          </div>
+          <div class="media-controls">
+            <button class="media-control" data-media-action="previous" aria-label="Previous track" title="Previous" disabled>&lsaquo;</button>
+            <button class="media-control play-pause" data-media-action="playPause" aria-label="Play or pause" title="Play/Pause" disabled>&#9654;</button>
+            <button class="media-control" data-media-action="next" aria-label="Next track" title="Next" disabled>&gt;</button>
+          </div>
+          <span class="media-playing-indicator" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
         </div>
       </section>
 
       <section class="system-monitor" aria-label="System monitor">
-        <span>CPU <strong id="cpuValue">--%</strong></span>
+        <span>CPU <strong id="cpuValue">--</strong></span>
         <span class="monitor-divider" aria-hidden="true"></span>
-        <span>RAM <strong id="ramValue">--%</strong></span>
+        <span>RAM <strong id="ramValue">--</strong></span>
         <span class="monitor-divider" aria-hidden="true"></span>
         <span id="batteryStatus" class="battery-normal">BAT <strong id="batteryValue">--</strong></span>
         <span class="monitor-divider" aria-hidden="true"></span>
         <span id="wifiStatus" class="wifi-status" tabindex="0" aria-label="WiFi status">
           <span class="wifi-icon" aria-hidden="true"></span>
-          <strong id="wifiValue">Unknown</strong>
+          <strong id="wifiValue">Checking...</strong>
           <span id="wifiTooltip" class="wifi-tooltip" role="status">
             <span>SSID <strong id="wifiSsid">Unknown</strong></span>
             <span>Signal <strong id="wifiSignal">Unknown</strong></span>
@@ -98,7 +108,6 @@
   <script>
     const dockShell = document.querySelector('.dock-shell');
     const dock = document.querySelector('.dock-content');
-    const dockPill = document.querySelector('.dock-pill');
     const appIconContainer = document.querySelector('.app-icons');
     const buttons = document.querySelectorAll('.dock-button');
     const cpuValue = document.querySelector('#cpuValue');
@@ -114,16 +123,18 @@
     const wifiInterface = document.querySelector('#wifiInterface');
     const wifiIp = document.querySelector('#wifiIp');
     const mediaWidget = document.querySelector('.media-widget');
+    const mediaArtwork = document.querySelector('#mediaArtwork');
     const mediaTitle = document.querySelector('#mediaTitle');
     const mediaArtist = document.querySelector('#mediaArtist');
     const mediaControls = document.querySelectorAll('.media-control');
     const playPauseButton = document.querySelector('.play-pause');
     const windowSwitcher = document.querySelector('#windowSwitcher');
-    const switcherApps = new Set(['chrome', 'vscode', 'opera']);
-    const trackedApps = new Set(['chrome', 'vscode', 'laragon', 'opera']);
+    const switcherApps = new Set(['chrome', 'vscode', 'files', 'opera']);
+    const trackedApps = new Set(['chrome', 'vscode', 'files', 'laragon', 'opera']);
     const switcherCache = new Map();
     const switcherHoverDelay = 100;
     const switcherCacheMaxAge = 10000;
+    const startupTimers = [];
     let batteryManager = null;
     let pointerX = 0;
     let magnifyFrame = null;
@@ -131,13 +142,26 @@
     let switcherHideTimer = null;
     let activeSwitcherButton = null;
     let activeSwitcherRequest = 0;
-    let dockMode = 'collapsed';
-    let collapseTimer = null;
-    let contentFadeTimer = null;
-    let pointerInsideDock = false;
-    let pointerInsideSwitcher = false;
     let dockEdge = 'bottom';
     let dockOrientation = 'horizontal';
+    let isMousePassthrough = null;
+
+    function logStartup(message) {
+      console.log(`[${new Date().toISOString()}] ${message}`);
+    }
+
+    function runDelayedStartupTask(label, delay, task) {
+      const timer = setTimeout(async () => {
+        try {
+          await task();
+          logStartup(`${label} loaded`);
+        } catch (error) {
+          console.error(`[${new Date().toISOString()}] ${label} startup failed:`, error);
+        }
+      }, delay);
+
+      startupTimers.push(timer);
+    }
 
     function applyDockPlacement(placement) {
       dockEdge = placement.edge || 'bottom';
@@ -148,67 +172,35 @@
       resetMagnification();
     }
 
-    async function setDockMode(mode) {
-      if (dockMode === mode) {
+    function setMousePassthrough(shouldPassthrough) {
+      if (isMousePassthrough === shouldPassthrough) {
         return;
       }
 
-      dockMode = mode;
-
-      if (contentFadeTimer) {
-        clearTimeout(contentFadeTimer);
-        contentFadeTimer = null;
-      }
-
-      if (mode === 'expanded') {
-        // Resize the transparent Electron window before fading in the full dock.
-        dockShell.classList.remove('collapsed');
-        dockShell.classList.add('expanded');
-        await window.dockApi.setDockMode('expanded');
-        requestAnimationFrame(() => {
-          dockShell.classList.add('content-visible');
-        });
-        return;
-      }
-
-      // Fade out controls first, then shrink the BrowserWindow into the pill.
-      dockShell.classList.remove('content-visible');
-      resetMagnification();
-      windowSwitcher.classList.add('is-hidden');
-      windowSwitcher.replaceChildren();
-
-      contentFadeTimer = setTimeout(async () => {
-        dockShell.classList.remove('expanded');
-        dockShell.classList.add('collapsed');
-        await window.dockApi.setDockMode('collapsed');
-      }, 150);
+      isMousePassthrough = shouldPassthrough;
+      window.dockApi.setMousePassthrough(shouldPassthrough);
     }
 
-    function scheduleCollapse() {
-      if (collapseTimer) {
-        clearTimeout(collapseTimer);
+    function isPointInElement(pointX, pointY, element) {
+      if (!element || element.classList.contains('is-hidden')) {
+        return false;
       }
 
-      collapseTimer = setTimeout(() => {
-        if (pointerInsideDock || pointerInsideSwitcher) {
-          return;
-        }
+      const rect = element.getBoundingClientRect();
 
-        resetMagnification();
-        windowSwitcher.classList.add('is-hidden');
-        windowSwitcher.replaceChildren();
-        setDockMode('collapsed');
-      }, 420);
+      return pointX >= rect.left &&
+        pointX <= rect.right &&
+        pointY >= rect.top &&
+        pointY <= rect.bottom;
     }
 
-    function expandDock() {
-      if (collapseTimer) {
-        clearTimeout(collapseTimer);
-        collapseTimer = null;
-      }
+    function updateMousePassthrough(event) {
+      const target = document.elementFromPoint(event.clientX, event.clientY);
+      const isOverDockUi = Boolean(target && target.closest('.dock, .window-switcher'));
+      const isOverVisibleSurface = isPointInElement(event.clientX, event.clientY, dock) ||
+        isPointInElement(event.clientX, event.clientY, windowSwitcher);
 
-      setDockMode('expanded');
-      refreshAppStatus();
+      setMousePassthrough(!(isOverDockUi || isOverVisibleSurface));
     }
 
     function setButtonMagnification(button, scale) {
@@ -236,10 +228,6 @@
     function updateMagnification() {
       magnifyFrame = null;
 
-      if (dockMode !== 'expanded') {
-        return;
-      }
-
       buttons.forEach((button) => {
         const rect = button.getBoundingClientRect();
         const iconCenter = dockOrientation === 'vertical'
@@ -253,10 +241,6 @@
     }
 
     function scheduleMagnification(event) {
-      if (dockMode !== 'expanded') {
-        return;
-      }
-
       pointerX = dockOrientation === 'vertical' ? event.clientY : event.clientX;
 
       if (magnifyFrame) {
@@ -303,7 +287,6 @@
         windowSwitcher.classList.add('is-hidden');
         windowSwitcher.replaceChildren();
         activeSwitcherButton = null;
-        scheduleCollapse();
       }, 160);
     }
 
@@ -423,10 +406,6 @@
     }
 
     function showWindowSwitcherAfterDelay(button) {
-      if (dockMode !== 'expanded') {
-        return;
-      }
-
       const appName = button.dataset.target;
 
       if (!switcherApps.has(appName)) {
@@ -476,10 +455,6 @@
 
     buttons.forEach((button) => {
       button.addEventListener('click', async () => {
-        if (dockMode !== 'expanded') {
-          return;
-        }
-
         const target = button.dataset.target;
 
         try {
@@ -513,38 +488,28 @@
       });
     });
 
-    dockPill.addEventListener('mouseenter', expandDock);
-    dockPill.addEventListener('focus', expandDock);
-    dockShell.addEventListener('mouseenter', () => {
-      pointerInsideDock = true;
-    });
     dockShell.addEventListener('mouseleave', () => {
-      pointerInsideDock = false;
       resetMagnification();
       hideWindowSwitcherSoon();
-      scheduleCollapse();
+      setMousePassthrough(true);
     });
 
+    document.addEventListener('mousemove', updateMousePassthrough);
+    document.addEventListener('mouseleave', () => setMousePassthrough(true));
+    dock.addEventListener('mousedown', () => setMousePassthrough(false));
     appIconContainer.addEventListener('mousemove', scheduleMagnification);
     appIconContainer.addEventListener('mouseleave', resetMagnification);
 
     windowSwitcher.addEventListener('mouseenter', () => {
-      pointerInsideSwitcher = true;
       clearSwitcherTimers();
-      expandDock();
+      refreshAppStatus();
     });
     windowSwitcher.addEventListener('mouseleave', () => {
-      pointerInsideSwitcher = false;
       hideWindowSwitcherSoon();
-      scheduleCollapse();
     });
 
     mediaControls.forEach((button) => {
       button.addEventListener('click', async () => {
-        if (dockMode !== 'expanded') {
-          return;
-        }
-
         try {
           await window.dockApi.controlMedia(button.dataset.mediaAction);
         } catch (error) {
@@ -678,13 +643,19 @@
 
     function updateMediaWidget(state) {
       const hasMedia = Boolean(state && state.available);
+      const subtitle = hasMedia
+        ? [state.artist, state.sourceAppId].filter(Boolean).join(' - ')
+        : '';
+      const hasArtwork = Boolean(hasMedia && state.thumbnailDataUrl);
 
       mediaWidget.classList.toggle('is-empty', !hasMedia);
       mediaWidget.classList.toggle('is-playing', Boolean(state && state.isPlaying));
+      mediaWidget.classList.toggle('has-artwork', hasArtwork);
       mediaTitle.textContent = hasMedia ? state.title : 'No media playing';
-      mediaArtist.textContent = hasMedia
-        ? [state.artist, state.sourceAppId].filter(Boolean).join(' - ')
-        : '';
+      mediaTitle.title = hasMedia ? state.title : 'No media playing';
+      mediaArtist.textContent = subtitle || (hasMedia ? 'Media session' : '');
+      mediaArtist.title = subtitle;
+      mediaArtwork.src = hasArtwork ? state.thumbnailDataUrl : '';
       playPauseButton.innerHTML = state && state.isPlaying ? '&#10074;&#10074;' : '&#9654;';
 
       mediaControls.forEach((button) => {
@@ -704,19 +675,27 @@
       });
 
     window.dockApi.onMediaUpdated(updateMediaWidget);
-    window.dockApi.getMediaState()
-      .then(updateMediaWidget)
-      .catch((error) => {
-        console.error('Could not load media state:', error);
-      });
+    updateTime();
 
-    setupBatteryMonitor();
-    updateSystemStats();
-    refreshAppStatus();
-    refreshWifiStatus();
-    setInterval(updateSystemStats, 1000);
-    setInterval(refreshAppStatus, 5000);
-    setInterval(refreshWifiStatus, 20000);
+    runDelayedStartupTask('system monitor', 500, async () => {
+      await setupBatteryMonitor();
+      await updateSystemStats();
+      setInterval(updateSystemStats, 1000);
+    });
+
+    runDelayedStartupTask('media', 1000, async () => {
+      updateMediaWidget(await window.dockApi.getMediaState());
+    });
+
+    runDelayedStartupTask('WiFi', 1500, async () => {
+      await refreshWifiStatus();
+      setInterval(refreshWifiStatus, 20000);
+    });
+
+    runDelayedStartupTask('window switcher/app detection', 2000, async () => {
+      await refreshAppStatus();
+      setInterval(refreshAppStatus, 10000);
+    });
   </script>
 </body>
 </html>
